@@ -178,6 +178,21 @@ class ShrinkingColumn(QVBoxLayout):
 		return False
 
 
+def fit_wrapped(widget : QWidget) -> bool:
+	"""gives a line that wraps (word wrapped text, a flow of chips) the height of all its rows at its width as its minimum.
+	a card's smallest height counts one row of them, so a column of cards at their smallest would overlap them. True when it changed"""
+	needed = 0
+	if widget.isVisible() and widget.width() > 0:
+		needed = widget.heightForWidth(widget.width())
+		# one row or less is what the card counts anyway
+		if needed <= widget.minimumSizeHint().height():
+			needed = 0
+	if widget.minimumHeight() == needed:
+		return False
+	widget.setMinimumHeight(needed)
+	return True
+
+
 def run_tag_values(session : Session) -> Dict[str, str]:
 	"""the file name tags that come from the settings and the clock rather than from the files"""
 	processors = session.processors()
@@ -1385,8 +1400,10 @@ class StudioPage(SourceSelection, QWidget):
 		self.target_fit_timer.setInterval(0)
 		self.target_fit_timer.timeout.connect(self.fit_target)
 		left_scroll.viewport().installEventFilter(self)
-		self.source_card.installEventFilter(self)
-		self.mapping_card.installEventFilter(self)
+		# the lines in the column that wrap, each keeps the height of its rows (fit_wrapped)
+		self.wrapped_lines = [ self.source_card.groups, self.mapping_card.footer_label, self.target_card.faces_label ]
+		for widget in [ self.source_card, self.mapping_card, self.mapping_card.body, self.target_card ] + self.wrapped_lines:
+			widget.installEventFilter(self)
 
 		# right column: search, processors + options
 		self.settings_column = SettingsColumn(session, self.splitter, expansion_key = 'studio_groups_expanded', preset_key = 'studio_preset', order_key = 'studio_group_order')
@@ -1438,14 +1455,19 @@ class StudioPage(SourceSelection, QWidget):
 		return self.left_scroll.viewport().height() - others
 
 	def fit_target(self) -> None:
+		for widget in self.wrapped_lines:
+			fit_wrapped(widget)
 		card = self.target_card
-		height = max(card.minimumSizeHint().height(), self.target_height or self.fitted_target_height())
+		# a dragged height is never taller than the column shows
+		dragged = min(self.target_height, self.left_scroll.viewport().height()) if self.target_height else None
+		height = max(card.minimumSizeHint().height(), dragged or self.fitted_target_height())
 		if card.height() != height or card.maximumHeight() != height:
 			card.setFixedHeight(height)
 
 	def set_target_height(self, height : Optional[int]) -> None:
 		"""None fits the target to the window again"""
-		self.target_height = None if height is None else max(self.target_card.minimumSizeHint().height(), min(height, 4000))
+		# the edge drags down at most until the card is as tall as the column shows
+		self.target_height = None if height is None else max(self.target_card.minimumSizeHint().height(), min(height, self.left_scroll.viewport().height()))
 		self.fit_target()
 		# the edge stays in view while it is dragged below the bottom of the column
 		card = self.target_card
