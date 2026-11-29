@@ -178,12 +178,32 @@ class ShrinkingColumn(QVBoxLayout):
 		return False
 
 
+class WrappedFlowLayout(FlowLayout):
+	"""a flow of chips whose height fit_wrapped looks after, see keep_wrapped"""
+
+	def hasHeightForWidth(self) -> bool:
+		return False
+
+
+def keep_wrapped(widget : QWidget) -> None:
+	"""a line that wraps no longer asks its column for the height its rows need at the column's width.
+	the column would give a card with such a line its preferred height while it counts only the smallest, and the cards
+	below would slide over it. fit_wrapped makes the height of the rows the line's minimum instead"""
+	if isinstance(widget.layout(), FlowLayout):
+		assert isinstance(widget.layout(), WrappedFlowLayout), 'a kept flow needs a WrappedFlowLayout'
+		return
+	policy = widget.sizePolicy()
+	policy.setHeightForWidth(False)
+	widget.setSizePolicy(policy)
+
+
 def fit_wrapped(widget : QWidget) -> bool:
 	"""gives a line that wraps (word wrapped text, a flow of chips) the height of all its rows at its width as its minimum.
 	a card's smallest height counts one row of them, so a column of cards at their smallest would overlap them. True when it changed"""
 	needed = 0
 	if widget.isVisible() and widget.width() > 0:
-		needed = widget.heightForWidth(widget.width())
+		layout = widget.layout()
+		needed = layout.heightForWidth(widget.width()) if layout is not None else widget.heightForWidth(widget.width())
 		# one row or less is what the card counts anyway
 		if needed <= widget.minimumSizeHint().height():
 			needed = 0
@@ -525,7 +545,7 @@ class SourceCard(SimpleCardWidget):
 
 		# the groups made with the Group button, as pills under the thumbnails
 		self.groups = QWidget(self)
-		self.groups_flow = FlowLayout(self.groups, needAni = False)
+		self.groups_flow = WrappedFlowLayout(self.groups, needAni = False)
 		self.groups_flow.setContentsMargins(0, 0, 0, 0)
 		self.groups_flow.setHorizontalSpacing(8)
 		self.groups_flow.setVerticalSpacing(6)
@@ -1402,6 +1422,8 @@ class StudioPage(SourceSelection, QWidget):
 		left_scroll.viewport().installEventFilter(self)
 		# the lines in the column that wrap, each keeps the height of its rows (fit_wrapped)
 		self.wrapped_lines = [ self.source_card.groups, self.mapping_card.footer_label, self.target_card.faces_label ]
+		for widget in self.wrapped_lines:
+			keep_wrapped(widget)
 		for widget in [ self.source_card, self.mapping_card, self.mapping_card.body, self.target_card ] + self.wrapped_lines:
 			widget.installEventFilter(self)
 
