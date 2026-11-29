@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QButtonGroup, QFile
 from qfluentwidgets import BodyLabel, CaptionLabel, CheckBox, ColorPickerButton, ComboBox, EditableComboBox, FluentIcon, HyperlinkButton, IconWidget, InfoBarIcon, LineEdit, MessageBox, PrimaryPushButton, ProgressBar, PushButton, SearchLineEdit, SimpleCardWidget, SingleDirectionScrollArea, StrongBodyLabel, SubtitleLabel, SwitchButton, ToolTipFilter, TransparentToolButton, isDarkTheme
 
 from ffstudio import APP_REPOSITORY, APP_VERSION, APP_VERSION_TEXT, BETA_BRANCH, BETA_COMMIT, BETA_FILE, FACEFUSION_MANAGEMENT, TESTED_FACEFUSION_COMMIT, TESTED_FACEFUSION_DATE
-from ffstudio.environment import PINNED_VERSIONS, PREREQUISITES, check_dependencies, compare_github_commits, create_process_environment, fetch_github_build, fetch_latest_beta, fetch_latest_release, release_is_newer_than_beta, find_conda, format_build, find_conda_base, find_facefusion_folders, find_missing_prerequisites, find_python_candidates, has_nvidia_gpu, is_facefusion_root, is_newer_version, probe_python_version, read_facefusion_build, read_ffmpeg_version, read_facefusion_version, switch_facefusion_commit, version_tuple, winget_install_args
+from ffstudio.environment import PINNED_VERSIONS, PREREQUISITES, check_dependencies, compare_facefusion, compare_github_commits, create_process_environment, fetch_github_build, fetch_latest_beta, fetch_latest_release, release_is_newer_than_beta, find_conda, format_build, find_conda_base, find_facefusion_folders, find_missing_prerequisites, find_python_candidates, has_nvidia_gpu, is_facefusion_root, is_newer_version, probe_python_version, read_facefusion_build, read_ffmpeg_version, read_facefusion_version, switch_facefusion_commit, version_tuple, winget_install_args
 from ffstudio.hardware import HardwareProbe
 from ffstudio.main_window import DEFAULT_ACCENT, apply_theme
 from ffstudio.option_panel import OptionPanel
@@ -18,7 +18,7 @@ from ffstudio.platforms import GPU_ONNXRUNTIME, IS_WINDOWS, PYTHON_NAME, conda_e
 from ffstudio.privacy import hide_private
 from ffstudio.session import MINIMUM_PYTHON, Session
 from ffstudio.updater import download_release, is_git_checkout, start_helper
-from ffstudio.widgets import ChoiceButton, PreviewView
+from ffstudio.widgets import ChoiceButton, PreviewView, beta_tag
 
 # minutes, 0 keeps them until the app closes
 KEEP_LOADED_CHOICES = [ (5, '5 minutes'), (10, '10 minutes'), (30, '30 minutes'), (60, '1 hour'), (0, 'Until the app closes') ]
@@ -110,6 +110,26 @@ def form_row(label : str, widgets : List[QWidget], parent : QWidget, label_width
 	if limited:
 		row.addStretch(1)
 	return row
+
+
+def beta_facefusion_text(beta : Dict[str, str]) -> str:
+	"""which facefusion a beta was tested with, and whether this PC has it"""
+	tested, tested_date = beta.get('facefusion_commit', '')[:7], beta.get('facefusion_date', '')
+	installed, installed_date = beta.get('installed_commit', '')[:7], beta.get('installed_date', '')[:10]
+	if not tested:
+		return 'StudioFF could not read which FaceFusion this beta was tested with, so some options may not work.'
+	tested_text = 'FaceFusion v4 commit %s%s' % (tested, ' (%s)' % tested_date if tested_date else '')
+	yours_text = 'commit %s%s' % (installed, ' (%s)' % installed_date if installed_date else '')
+	match = beta.get('facefusion_match')
+	if match == 'same':
+		return 'This beta was tested with %s, the one you have.' % tested_text
+	if not installed:
+		return 'This beta was tested with %s. StudioFF could not read which commit your FaceFusion is on.' % tested_text
+	if match == 'older':
+		return 'This beta was tested with %s. Your FaceFusion is on %s, which is older: update FaceFusion to %s first, or some options may not work.' % (tested_text, yours_text, tested)
+	if match == 'newer':
+		return 'This beta was tested with %s. Your FaceFusion is on %s, which is newer and was not tested with this beta, so some options may not work.' % (tested_text, yours_text)
+	return 'This beta was tested with %s. Your FaceFusion is on %s, a different commit, so some options may not work.' % (tested_text, yours_text)
 
 
 def github_page(repository : str) -> str:
@@ -1003,7 +1023,15 @@ class SetupPage(QWidget):
 		card, layout = section_card('StudioFF updates', 'Checks GitHub for a newer release of this app. An orange dot on the Settings gear means one is out.', parent)
 		self.studio_version_label = BodyLabel(APP_VERSION_TEXT, card)
 		self.studio_version_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-		layout.addLayout(form_row('This app', [ self.studio_version_label ], card))
+		version_row = QWidget(card)
+		version_layout = QHBoxLayout(version_row)
+		version_layout.setContentsMargins(0, 0, 0, 0)
+		version_layout.setSpacing(10)
+		version_layout.addWidget(self.studio_version_label)
+		if BETA_COMMIT:
+			version_layout.addWidget(beta_tag(version_row), 0, Qt.AlignmentFlag.AlignVCenter)
+		version_layout.addStretch(1)
+		layout.addLayout(form_row('This app', [ version_row ], card))
 		self.studio_release_label = BodyLabel('Not checked yet', card)
 		self.studio_release_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 		layout.addLayout(form_row('Latest release', [ self.studio_release_label ], card))
@@ -1148,6 +1176,12 @@ class SetupPage(QWidget):
 	def fetch_studio_beta(self) -> None:
 		try:
 			beta = fetch_latest_beta(APP_REPOSITORY, BETA_BRANCH)
+			# the facefusion this PC has, against the one the beta was tested with
+			root = self.session.facefusion_root
+			installed = read_facefusion_build(root) if root else {}
+			beta['installed_commit'] = installed.get('commit', '')
+			beta['installed_date'] = installed.get('date', '')
+			beta['facefusion_match'] = compare_facefusion(beta['installed_commit'], beta.get('facefusion_commit', ''))
 		except Exception as exception:
 			beta = { 'error': str(exception) }
 		self.studio_beta_checked.emit(beta)
@@ -1158,15 +1192,22 @@ class SetupPage(QWidget):
 			self.studio_update_status.set_status('error', 'Could not reach GitHub: %s' % (beta.get('error') or 'no commit found'))
 			return
 		commit, date = beta['commit'], beta['date'][:10]
+		facefusion = beta_facefusion_text(beta)
 		if commit == BETA_COMMIT:
-			self.studio_update_status.set_status('success', 'You have the latest beta (test %s, %s).' % (commit[:7], date))
+			self.studio_update_status.set_status('success' if beta.get('facefusion_match') == 'same' else 'warning', 'You have the latest beta (test %s, %s). %s' % (commit[:7], date, facefusion))
 			return
 		self.studio_update_status.hide()
-		text = ('A beta is the newest StudioFF code on GitHub (test %s, %s), before it becomes a release.\n\n'
-			'It is not fully tested, and it may need a newer FaceFusion than you have, so some options can stop working.\n\n'
-			'Your settings, presets and FaceFusion stay as they are. Once a release comes out, Update to it here. '
-			'Go Back to the latest release here returns you to it at any time.' % (commit[:7], date))
-		if not MessageBox('Install StudioFF beta %s?' % commit[:7], text + self.running_job_note(), self.window()).exec():
+		# the facefusion line starts with a green check when this PC has the tested one, else a caution sign
+		mark = '✅' if beta.get('facefusion_match') == 'same' else '⚠️'
+		paragraphs = [ 'A beta is the newest StudioFF code on GitHub (test %s, %s), before it becomes a release. It is not fully tested.' % (commit[:7], date),
+			mark + '  ' + facefusion,
+			'Your settings, presets and FaceFusion stay as they are. Once a release comes out, Update to it here. Go Back to the latest release here returns you to it at any time.' ]
+		running = self.running_job_note().strip()
+		if running:
+			paragraphs.append(running)
+		box = MessageBox('Install StudioFF beta %s?' % commit[:7], '\n\n'.join(paragraphs), self.window())
+		box.yesButton.setText('Install Beta')
+		if not box.exec():
 			return
 		self.start_studio_download({ 'tag': 'the beta (test %s)' % commit[:7], 'zip': beta['zip'], 'beta': commit, 'date': beta['date'] })
 

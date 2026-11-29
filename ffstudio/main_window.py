@@ -6,10 +6,10 @@ from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 from qfluentwidgets import CaptionLabel, DotInfoBadge, FluentIcon, FluentWindow, InfoBar, InfoBarPosition, NavigationItemPosition, Theme, ToolTipFilter, TransparentPushButton, isDarkTheme, setTheme, setThemeColor
 
-from ffstudio import APP_NAME, APP_VERSION_TEXT, FACEFUSION_MANAGEMENT, splash
+from ffstudio import APP_NAME, APP_VERSION_TEXT, BETA_COMMIT, FACEFUSION_MANAGEMENT, splash
 from ffstudio.config import APP_DIR
 from ffstudio.session import Session
-from ffstudio.widgets import PreviewView
+from ffstudio.widgets import PreviewView, beta_tag
 
 THEMES = { 'auto': Theme.AUTO, 'light': Theme.LIGHT, 'dark': Theme.DARK }
 DEFAULT_ACCENT = '#7c5cff'
@@ -149,6 +149,9 @@ class MainWindow(FluentWindow):
 		self.version_label.setTextColor('#808080', '#9a9a9a')
 		self.titleBar.hBoxLayout.insertSpacing(2, 8)
 		self.titleBar.hBoxLayout.insertWidget(3, self.version_label, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+		if BETA_COMMIT:
+			self.titleBar.hBoxLayout.insertSpacing(4, 8)
+			self.titleBar.hBoxLayout.insertWidget(5, beta_tag(self.titleBar), 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 		# and after it, while a newer release is out, the button that installs it
 		self.update_button = TransparentPushButton(FluentIcon.DOWNLOAD, '', self.titleBar)
 		self.update_button.setFixedHeight(26)
@@ -156,8 +159,9 @@ class MainWindow(FluentWindow):
 		self.update_button.installEventFilter(ToolTipFilter(self.update_button))
 		self.update_button.clicked.connect(self.update_studio_now)
 		self.update_button.hide()
-		self.titleBar.hBoxLayout.insertSpacing(4, 10)
-		self.titleBar.hBoxLayout.insertWidget(5, self.update_button, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+		after_version = 6 if BETA_COMMIT else 4
+		self.titleBar.hBoxLayout.insertSpacing(after_version, 10)
+		self.titleBar.hBoxLayout.insertWidget(after_version + 1, self.update_button, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 		# graphics card, processor and memory use, left of the window buttons
 		from ffstudio.monitor import MonitorBar, SystemMonitor
 		self.monitor_bar = MonitorBar(self.titleBar)

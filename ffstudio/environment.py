@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.error
@@ -199,7 +200,41 @@ def fetch_latest_beta(repository : str, branch : str) -> Dict[str, str]:
 	"""the newest commit of the branch a beta comes from, its date and source zip. blocks, so run it off the ui thread"""
 	head = fetch_github_json('repos/%s/branches/%s' % (repository, urllib.parse.quote(branch)))['commit']
 	commit = head.get('sha', '')
-	return { 'commit': commit, 'date': head.get('commit', {}).get('committer', {}).get('date', '') or '', 'zip': 'https://api.github.com/repos/%s/zipball/%s' % (repository, commit) }
+	beta = { 'commit': commit, 'date': head.get('commit', {}).get('committer', {}).get('date', '') or '', 'zip': 'https://api.github.com/repos/%s/zipball/%s' % (repository, commit) }
+	beta.update(fetch_tested_facefusion(repository, commit))
+	return beta
+
+
+def fetch_tested_facefusion(repository : str, commit : str) -> Dict[str, str]:
+	"""the facefusion commit and date a StudioFF commit was tested with, read from its ffstudio/__init__.py on github.
+	empty strings when it cannot be read. blocks, so run it off the ui thread"""
+	tested = { 'facefusion_commit': '', 'facefusion_date': '' }
+	request = urllib.request.Request('https://raw.githubusercontent.com/%s/%s/ffstudio/__init__.py' % (repository, commit), headers = { 'User-Agent': 'StudioFF' })
+	try:
+		with urllib.request.urlopen(request, timeout = 15) as response:
+			text = response.read().decode('utf-8', 'replace')
+	except (OSError, urllib.error.URLError):
+		return tested
+	for key, name in [ ('facefusion_commit', 'TESTED_FACEFUSION_COMMIT'), ('facefusion_date', 'TESTED_FACEFUSION_DATE') ]:
+		match = re.search(r"^%s\s*=\s*'([^']*)'" % name, text, re.MULTILINE)
+		if match:
+			tested[key] = match.group(1)
+	return tested
+
+
+def compare_facefusion(installed : str, tested : str) -> str:
+	"""where the installed facefusion commit stands against the tested one: same, older, newer or unknown.
+	blocks, so run it off the ui thread"""
+	if not installed or not tested:
+		return 'unknown'
+	if installed.startswith(tested) or tested.startswith(installed):
+		return 'same'
+	try:
+		status = compare_github_commits('facefusion/facefusion', installed, tested)['status']
+	except Exception:
+		return 'unknown'
+	# ahead: the tested commit has commits the installed one lacks
+	return { 'identical': 'same', 'ahead': 'older', 'behind': 'newer' }.get(status, 'unknown')
 
 
 def release_is_newer_than_beta(repository : str, tag : str, beta_commit : str, version : str) -> bool:

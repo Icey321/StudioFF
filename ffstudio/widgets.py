@@ -15,6 +15,20 @@ from qfluentwidgets.components.widgets.spin_box import CompactSpinBoxBase, SpinI
 
 from ffstudio.drive import describe_drive, drive_text, is_reading
 
+# the tag beside the version while a beta is installed, orange like the update dot
+BETA_TAG_COLOR = '#ff8c00'
+
+
+def beta_tag(parent : QWidget) -> QWidget:
+	"""a small orange BETA pill, so it is plain the app is a beta"""
+	tag = CaptionLabel('BETA', parent)
+	tag.setFont(QFont(tag.font().family(), 8, QFont.Weight.Bold))
+	tag.setStyleSheet('QLabel { background: %s; color: white; border-radius: 4px; padding: 1px 6px; letter-spacing: 1px }' % BETA_TAG_COLOR)
+	tag.setToolTip('This is a beta: the newest StudioFF code, before it is a release. It is not fully tested')
+	tag.installEventFilter(ToolTipFilter(tag))
+	tag.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+	return tag
+
 
 class WheelGuard(QObject):
 	"""lets the mouse wheel change a control only after it was clicked, otherwise the wheel scrolls the page"""
