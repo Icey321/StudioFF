@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 from qfluentwidgets import CaptionLabel, DotInfoBadge, FluentIcon, FluentWindow, InfoBar, InfoBarPosition, NavigationItemPosition, Theme, ToolTipFilter, TransparentPushButton, isDarkTheme, setTheme, setThemeColor
 
-from ffstudio import APP_NAME, APP_VERSION, FACEFUSION_MANAGEMENT, splash
+from ffstudio import APP_NAME, APP_VERSION_TEXT, FACEFUSION_MANAGEMENT, splash
 from ffstudio.config import APP_DIR
 from ffstudio.session import Session
 from ffstudio.widgets import PreviewView
@@ -145,7 +145,7 @@ class MainWindow(FluentWindow):
 		# only the X in the title bar minimizes or goes to the tray, the taskbar's Close window and Alt+F4 really quit
 		self.titleBar.closeBtn.clicked.disconnect()
 		self.titleBar.closeBtn.clicked.connect(self.on_close_button)
-		self.version_label = CaptionLabel('v' + APP_VERSION, self.titleBar)
+		self.version_label = CaptionLabel(APP_VERSION_TEXT, self.titleBar)
 		self.version_label.setTextColor('#808080', '#9a9a9a')
 		self.titleBar.hBoxLayout.insertSpacing(2, 8)
 		self.titleBar.hBoxLayout.insertWidget(3, self.version_label, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -219,7 +219,7 @@ class MainWindow(FluentWindow):
 		if update_result and update_result[0]:
 			self.show_notification('success', 'StudioFF updated', 'You are now on %s.' % update_result[1])
 		elif update_result:
-			self.show_notification('error', 'The update did not install', '%s. StudioFF stayed on v%s.' % (update_result[1][:1].upper() + update_result[1][1:].rstrip('.'), APP_VERSION))
+			self.show_notification('error', 'The update did not install', '%s. StudioFF stayed on %s.' % (update_result[1][:1].upper() + update_result[1][1:].rstrip('.'), APP_VERSION_TEXT))
 		if self.session.config.get('check_updates_at_startup') is not False:
 			self.setup_page.check_studio_update(quiet = True)
 		if not self.session.is_configured():

@@ -195,6 +195,27 @@ def fetch_latest_release(repository : str) -> Dict[str, str]:
 	return { 'tag': release.get('tag_name', ''), 'url': release.get('html_url', ''), 'date': release.get('published_at', '') or '', 'zip': release.get('zipball_url', '') or '' }
 
 
+def fetch_latest_beta(repository : str, branch : str) -> Dict[str, str]:
+	"""the newest commit of the branch a beta comes from, its date and source zip. blocks, so run it off the ui thread"""
+	head = fetch_github_json('repos/%s/branches/%s' % (repository, urllib.parse.quote(branch)))['commit']
+	commit = head.get('sha', '')
+	return { 'commit': commit, 'date': head.get('commit', {}).get('committer', {}).get('date', '') or '', 'zip': 'https://api.github.com/repos/%s/zipball/%s' % (repository, commit) }
+
+
+def release_is_newer_than_beta(repository : str, tag : str, beta_commit : str, version : str) -> bool:
+	"""whether a release holds commits the installed beta lacks. a beta carries the number of the release still to come,
+	so the release of that same number counts as newer. blocks, so run it off the ui thread"""
+	try:
+		status = compare_github_commits(repository, beta_commit, tag)['status']
+	except Exception:
+		status = ''
+	if status in ('identical', 'behind'):
+		return False
+	if status in ('ahead', 'diverged'):
+		return True
+	return not is_newer_version(version, tag)
+
+
 def is_newer_version(tag : str, current : str) -> bool:
 	"""compares every number of two versions like v0.10.1 and 0.2, a tag without numbers is never newer"""
 	def numbers(version : str) -> tuple:

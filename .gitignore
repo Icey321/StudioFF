@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .claude/settings.local.json
 _previews/
+
+# the commit Get Latest Beta installed, written on users' PCs only
+ffstudio/BETA

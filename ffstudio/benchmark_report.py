@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen
 
-from ffstudio import APP_VERSION
+from ffstudio import APP_VERSION_TEXT
 from ffstudio.platforms import UI_FONT
 
 
@@ -190,7 +190,7 @@ class ReportPainter:
 		when = runs[0][0].get('when') if runs and runs[0] else ''
 		self.text(QRectF(left, PADDING + 8, width, 0), when, make_font(10), MUTED, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
 		self.y += 2
-		self.y += self.text(QRectF(left, self.y, width, 0), 'Tested with StudioFF v%s' % APP_VERSION, make_font(9.5), MUTED)
+		self.y += self.text(QRectF(left, self.y, width, 0), 'Tested with StudioFF %s' % APP_VERSION_TEXT, make_font(9.5), MUTED)
 		self.y += 18
 
 		# hardware

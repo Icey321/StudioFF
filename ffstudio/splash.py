@@ -7,7 +7,7 @@ from PySide6.QtCore import QEventLoop, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
-from ffstudio import APP_NAME, APP_VERSION
+from ffstudio import APP_NAME, APP_VERSION_TEXT
 from ffstudio.config import APP_DIR, AppConfig, DATA_DIR
 from ffstudio.platforms import UI_FONT
 
@@ -85,7 +85,7 @@ class Splash(QWidget):
 		painter.drawText(QRectF(124, 42, 320, 40), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, APP_NAME)
 		painter.setFont(QFont(UI_FONT, 10))
 		painter.setPen(dim)
-		painter.drawText(QRectF(125, 82, 320, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, 'Version ' + APP_VERSION)
+		painter.drawText(QRectF(125, 82, 320, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, 'Version ' + APP_VERSION_TEXT[1:])
 
 		painter.drawText(QRectF(32, 136, 340, 22), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.status)
 		painter.drawText(QRectF(372, 136, 56, 22), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, '%d%%' % round(self.progress() * 100))

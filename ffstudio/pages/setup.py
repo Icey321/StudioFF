@@ -8,8 +8,8 @@ from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import QAbstractButton, QApplication, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, CheckBox, ColorPickerButton, ComboBox, EditableComboBox, FluentIcon, HyperlinkButton, IconWidget, InfoBarIcon, LineEdit, MessageBox, PrimaryPushButton, ProgressBar, PushButton, SearchLineEdit, SimpleCardWidget, SingleDirectionScrollArea, StrongBodyLabel, SubtitleLabel, SwitchButton, ToolTipFilter, TransparentToolButton, isDarkTheme
 
-from ffstudio import APP_REPOSITORY, APP_VERSION, FACEFUSION_MANAGEMENT, TESTED_FACEFUSION_COMMIT, TESTED_FACEFUSION_DATE
-from ffstudio.environment import PINNED_VERSIONS, PREREQUISITES, check_dependencies, compare_github_commits, create_process_environment, fetch_github_build, fetch_latest_release, find_conda, format_build, find_conda_base, find_facefusion_folders, find_missing_prerequisites, find_python_candidates, has_nvidia_gpu, is_facefusion_root, is_newer_version, probe_python_version, read_facefusion_build, read_ffmpeg_version, read_facefusion_version, switch_facefusion_commit, version_tuple, winget_install_args
+from ffstudio import APP_REPOSITORY, APP_VERSION, APP_VERSION_TEXT, BETA_BRANCH, BETA_COMMIT, BETA_FILE, FACEFUSION_MANAGEMENT, TESTED_FACEFUSION_COMMIT, TESTED_FACEFUSION_DATE
+from ffstudio.environment import PINNED_VERSIONS, PREREQUISITES, check_dependencies, compare_github_commits, create_process_environment, fetch_github_build, fetch_latest_beta, fetch_latest_release, release_is_newer_than_beta, find_conda, format_build, find_conda_base, find_facefusion_folders, find_missing_prerequisites, find_python_candidates, has_nvidia_gpu, is_facefusion_root, is_newer_version, probe_python_version, read_facefusion_build, read_ffmpeg_version, read_facefusion_version, switch_facefusion_commit, version_tuple, winget_install_args
 from ffstudio.hardware import HardwareProbe
 from ffstudio.main_window import DEFAULT_ACCENT, apply_theme
 from ffstudio.option_panel import OptionPanel
@@ -198,6 +198,8 @@ class SetupPage(QWidget):
 	studio_update_found = Signal(bool)
 	# true while github has newer FaceFusion commits or a newer release than the installed one
 	facefusion_update_found = Signal(bool)
+	# the newest beta on github, or an error, from a worker thread
+	studio_beta_checked = Signal(object)
 	studio_download_progress = Signal(int, int)
 	# the folder of the downloaded files, or an error
 	studio_download_finished = Signal(str, str)
@@ -304,6 +306,7 @@ class SetupPage(QWidget):
 		session.runner.finished.connect(self.on_runner_finished)
 		self.update_checked.connect(self.on_update_checked)
 		self.studio_update_checked.connect(self.on_studio_update_checked)
+		self.studio_beta_checked.connect(self.on_studio_beta_checked)
 		self.studio_download_progress.connect(self.on_studio_download_progress)
 		self.studio_download_finished.connect(self.on_studio_download_finished)
 		self.python_probed.connect(self.on_python_probed)
@@ -812,7 +815,7 @@ class SetupPage(QWidget):
 			label.setText(info.get(HARDWARE_KEYS.get(name, name)) or 'Unknown')
 
 	def copy_system_info(self) -> None:
-		lines = [ 'StudioFF v%s' % APP_VERSION, 'Operating System: %s' % self.windows_label.text() ]
+		lines = [ 'StudioFF %s' % APP_VERSION_TEXT, 'Operating System: %s' % self.windows_label.text() ]
 		for name, label in self.hardware_labels.items():
 			# a second graphics card goes on its own indented line
 			lines.append('%s: %s' % (name, label.text().replace('\n', '\n    ')))
@@ -998,29 +1001,42 @@ class SetupPage(QWidget):
 
 	def create_studio_update_card(self, parent : QWidget) -> QWidget:
 		card, layout = section_card('StudioFF updates', 'Checks GitHub for a newer release of this app. An orange dot on the Settings gear means one is out.', parent)
-		self.studio_version_label = BodyLabel('v' + APP_VERSION, card)
+		self.studio_version_label = BodyLabel(APP_VERSION_TEXT, card)
 		self.studio_version_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 		layout.addLayout(form_row('This app', [ self.studio_version_label ], card))
 		self.studio_release_label = BodyLabel('Not checked yet', card)
 		self.studio_release_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 		layout.addLayout(form_row('Latest release', [ self.studio_release_label ], card))
+		self.beta_switch = SwitchButton(card)
+		self.beta_switch.setChecked(bool(self.session.config.get('show_beta_versions')) or bool(BETA_COMMIT))
+		self.beta_switch.checkedChanged.connect(self.on_beta_toggled)
+		layout.addLayout(form_row('Beta versions', [ BodyLabel('Show the Get Latest Beta button, for trying fixes before they are released', card), self.beta_switch ], card))
 		buttons = QHBoxLayout()
 		buttons.addSpacing(138)
 		self.studio_install_button = PrimaryPushButton(FluentIcon.DOWNLOAD, 'Update StudioFF', card)
 		self.studio_install_button.clicked.connect(self.install_studio_update)
 		self.studio_install_button.hide()
 		self.studio_release = {}
+		# what is being downloaded: a release, or a beta with its commit
+		self.studio_download : Dict[str, str] = {}
 		buttons.addWidget(self.studio_install_button)
 		buttons.addSpacing(4)
 		self.studio_update_button = PushButton(FluentIcon.UPDATE, 'Check for StudioFF Updates', card)
 		self.studio_update_button.clicked.connect(lambda: self.check_studio_update())
+		# the newest code on github before it is a release, only while Beta Versions is on (or a beta is installed)
+		self.studio_beta_button = PushButton(FluentIcon.DEVELOPER_TOOLS, 'Get Latest Beta', card)
+		self.studio_beta_button.setToolTip('Install the newest StudioFF code on GitHub, before it becomes a release. It is not fully tested')
+		self.studio_beta_button.installEventFilter(ToolTipFilter(self.studio_beta_button))
+		self.studio_beta_button.clicked.connect(self.check_studio_beta)
 		self.studio_release_link = HyperlinkButton('https://github.com/%s/releases' % APP_REPOSITORY, 'Open Releases', card, FluentIcon.GITHUB)
 		self.studio_update_status = StatusLine(card)
 		self.studio_update_status.hide()
 		buttons.addWidget(self.studio_update_button)
 		buttons.addSpacing(4)
+		buttons.addWidget(self.studio_beta_button)
+		buttons.addSpacing(4)
 		buttons.addWidget(self.studio_release_link)
-		for button in [ self.studio_install_button, self.studio_update_button, self.studio_release_link ]:
+		for button in [ self.studio_install_button, self.studio_update_button, self.studio_beta_button, self.studio_release_link ]:
 			button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 		buttons.addSpacing(8)
 		buttons.addWidget(self.studio_update_status, 1)
@@ -1032,7 +1048,17 @@ class SetupPage(QWidget):
 		download_row.addSpacing(138)
 		download_row.addWidget(self.studio_download_bar, 1)
 		layout.addLayout(download_row)
+		self.studio_beta_button.setVisible(self.beta_switch.isChecked())
+		# a git checkout is updated with git, copying a download over it would mix the two
+		self.studio_beta_button.setEnabled(not is_git_checkout())
+		if is_git_checkout():
+			self.studio_beta_button.setToolTip(GIT_CHECKOUT_TIP)
 		return card
+
+	def on_beta_toggled(self, checked : bool) -> None:
+		self.session.config.set('show_beta_versions', checked)
+		self.session.config.save()
+		self.studio_beta_button.setVisible(checked)
 
 	def on_startup_check_toggled(self, checked : bool) -> None:
 		self.session.config.set('check_updates_at_startup', checked)
@@ -1055,6 +1081,9 @@ class SetupPage(QWidget):
 	def fetch_studio_update(self, quiet : bool) -> None:
 		try:
 			release = fetch_latest_release(APP_REPOSITORY)
+			# on a beta a release is newer when it holds commits the beta lacks, the version number cannot tell
+			if BETA_COMMIT and release['tag']:
+				release['newer'] = release_is_newer_than_beta(APP_REPOSITORY, release['tag'], BETA_COMMIT, APP_VERSION)
 		except Exception as exception:
 			release = { 'error': str(exception) }
 		self.studio_update_checked.emit(release, quiet)
@@ -1067,10 +1096,12 @@ class SetupPage(QWidget):
 			return
 		tag = release['tag']
 		self.studio_release_label.setText('  ·  '.join(part for part in [ tag, release['date'][:10] ] if part) or 'No releases yet')
-		newer = is_newer_version(tag, APP_VERSION)
-		self.studio_release = release if newer else {}
-		self.studio_install_button.setText('Update to %s' % tag if newer else 'Update StudioFF')
-		self.studio_install_button.setVisible(newer and bool(release.get('zip')))
+		newer = release['newer'] if 'newer' in release else is_newer_version(tag, APP_VERSION)
+		# on a beta the release is offered either way, an older one takes the app back to it
+		go_back = bool(BETA_COMMIT) and bool(tag) and not newer
+		self.studio_release = release if newer or go_back else {}
+		self.studio_install_button.setText('Update to %s' % tag if newer else 'Go Back to %s' % tag if go_back else 'Update StudioFF')
+		self.studio_install_button.setVisible((newer or go_back) and bool(release.get('zip')))
 		# a git checkout is updated with git, copying a release over it would mix the two
 		self.studio_install_button.setEnabled(not is_git_checkout() and self.studio_download_bar.isHidden())
 		self.studio_install_button.setToolTip(GIT_CHECKOUT_TIP if is_git_checkout() else '')
@@ -1082,27 +1113,74 @@ class SetupPage(QWidget):
 		else:
 			self.studio_release_link.setUrl('https://github.com/%s/releases' % APP_REPOSITORY)
 			self.studio_release_link.setText('Open Releases')
-			self.studio_update_status.set_status('success', 'You have the most current version of StudioFF.')
+			if go_back:
+				self.studio_update_status.set_status('info', 'You are on a beta, newer than release %s.' % tag)
+			else:
+				self.studio_update_status.set_status('success', 'You have the most current version of StudioFF.')
 			self.studio_update_status.setVisible(not quiet or self.studio_update_status.isVisible())
 		self.studio_release_link.adjustSize()
 		self.studio_update_found.emit(newer)
+
+	def running_job_note(self) -> str:
+		return '\n\nFaceFusion is still running "%s", the update stops it.' % self.session.task if self.session.runner.is_running() else ''
 
 	def install_studio_update(self, confirm : bool = True) -> None:
 		tag = self.studio_release.get('tag', '')
 		if not tag:
 			return
-		text = 'StudioFF downloads %s, closes, updates itself and opens again. Your settings, presets and FaceFusion stay as they are.' % tag
-		if self.session.runner.is_running():
-			text += '\n\nFaceFusion is still running "%s", the update stops it.' % self.session.task
-		if confirm and not MessageBox('Update StudioFF to %s?' % tag, text, self.window()).exec():
+		going_back = bool(BETA_COMMIT) and not self.studio_release.get('newer', True)
+		if going_back:
+			title = 'Go back to StudioFF %s?' % tag
+			text = 'StudioFF downloads release %s, closes, replaces the beta with it and opens again. Your settings, presets and FaceFusion stay as they are.' % tag
+		else:
+			title = 'Update StudioFF to %s?' % tag
+			text = 'StudioFF downloads %s, closes, updates itself and opens again. Your settings, presets and FaceFusion stay as they are.' % tag
+		if confirm and not MessageBox(title, text + self.running_job_note(), self.window()).exec():
 			return
+		self.start_studio_download({ 'tag': tag, 'zip': self.studio_release['zip'] })
+
+	def check_studio_beta(self) -> None:
+		self.studio_beta_button.setEnabled(False)
+		self.studio_update_status.set_status('info', 'Checking GitHub for the latest beta…')
+		self.studio_update_status.show()
+		threading.Thread(target = self.fetch_studio_beta, daemon = True).start()
+
+	def fetch_studio_beta(self) -> None:
+		try:
+			beta = fetch_latest_beta(APP_REPOSITORY, BETA_BRANCH)
+		except Exception as exception:
+			beta = { 'error': str(exception) }
+		self.studio_beta_checked.emit(beta)
+
+	def on_studio_beta_checked(self, beta : Dict[str, str]) -> None:
+		self.studio_beta_button.setEnabled(self.studio_download_bar.isHidden())
+		if beta.get('error') or not beta.get('commit'):
+			self.studio_update_status.set_status('error', 'Could not reach GitHub: %s' % (beta.get('error') or 'no commit found'))
+			return
+		commit, date = beta['commit'], beta['date'][:10]
+		if commit == BETA_COMMIT:
+			self.studio_update_status.set_status('success', 'You have the latest beta (test %s, %s).' % (commit[:7], date))
+			return
+		self.studio_update_status.hide()
+		text = ('A beta is the newest StudioFF code on GitHub (test %s, %s), before it becomes a release.\n\n'
+			'It is not fully tested, and it may need a newer FaceFusion than you have, so some options can stop working.\n\n'
+			'Your settings, presets and FaceFusion stay as they are. Once a release comes out, Update to it here. '
+			'Go Back to the latest release here returns you to it at any time.' % (commit[:7], date))
+		if not MessageBox('Install StudioFF beta %s?' % commit[:7], text + self.running_job_note(), self.window()).exec():
+			return
+		self.start_studio_download({ 'tag': 'the beta (test %s)' % commit[:7], 'zip': beta['zip'], 'beta': commit, 'date': beta['date'] })
+
+	def start_studio_download(self, download : Dict[str, str]) -> None:
+		"""download is the tag to show, the zip, and for a beta its commit and date"""
+		self.studio_download = download
 		self.studio_install_button.setEnabled(False)
 		self.studio_update_button.setEnabled(False)
+		self.studio_beta_button.setEnabled(False)
 		self.studio_download_bar.setRange(0, 0)
 		self.studio_download_bar.show()
-		self.studio_update_status.set_status('info', 'Downloading %s…' % tag)
+		self.studio_update_status.set_status('info', 'Downloading %s…' % download['tag'])
 		self.studio_update_status.show()
-		threading.Thread(target = self.download_studio_update, args = (self.studio_release['zip'],), daemon = True).start()
+		threading.Thread(target = self.download_studio_update, args = (download['zip'],), daemon = True).start()
 
 	def download_studio_update(self, zip_url : str) -> None:
 		try:
@@ -1116,16 +1194,25 @@ class SetupPage(QWidget):
 		if total:
 			self.studio_download_bar.setRange(0, total)
 			self.studio_download_bar.setValue(done)
-		self.studio_update_status.set_status('info', 'Downloading %s…  %.1f MB' % (self.studio_release.get('tag', ''), done / 1048576))
+		self.studio_update_status.set_status('info', 'Downloading %s…  %.1f MB' % (self.studio_download.get('tag', ''), done / 1048576))
 
 	def on_studio_download_finished(self, source : str, error : str) -> None:
 		self.studio_download_bar.hide()
 		self.studio_update_button.setEnabled(True)
 		self.studio_install_button.setEnabled(True)
+		self.studio_beta_button.setEnabled(not is_git_checkout())
 		if error:
 			self.studio_update_status.set_status('error', 'The download failed: %s' % error)
 			return
-		self.studio_update_status.set_status('info', 'Closing to install %s…' % self.studio_release['tag'])
+		if self.studio_download.get('beta'):
+			# the beta's commit goes with its files, the title bar and the update check read it
+			try:
+				with open(os.path.join(source, 'ffstudio', os.path.basename(BETA_FILE)), 'w', encoding = 'utf-8') as beta_file:
+					beta_file.write('%s\n%s\n' % (self.studio_download['beta'], self.studio_download.get('date', '')))
+			except OSError as exception:
+				self.studio_update_status.set_status('error', 'The beta could not be prepared: %s' % exception)
+				return
+		self.studio_update_status.set_status('info', 'Closing to install %s…' % self.studio_download['tag'])
 		window = self.window()
 		# the running job was already confirmed in the update question, a batch worker may still be ending when close asks
 		if self.session.runner.is_running():
@@ -1137,7 +1224,7 @@ class SetupPage(QWidget):
 		if window.isVisible():
 			self.studio_update_status.set_status('warning', 'The update was not installed because the app stayed open.')
 			return
-		start_helper(source, self.studio_release['tag'])
+		start_helper(source, self.studio_download['tag'])
 		QApplication.quit()
 
 	# appearance
