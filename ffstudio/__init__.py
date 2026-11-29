@@ -2,7 +2,7 @@ import os
 
 APP_NAME = 'StudioFF'
 # the tag of the github release this code ships as, raise it before each release
-APP_VERSION = '0.69.1'
+APP_VERSION = '0.70'
 APP_REPOSITORY = 'Icey321/StudioFF'
 # the branch Get Latest Beta installs from
 BETA_BRANCH = 'main'
