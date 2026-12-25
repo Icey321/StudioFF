@@ -5,13 +5,17 @@
   scratchpad. Nik's real settings (`%APPDATA%\StudioFF`) are NOT shielded from Claude: on
   2026-10-29 a test without it wiped his source faces, names and a face mapping.
 
-- StudioFF supports only the tested FaceFusion v4 commit (`TESTED_FACEFUSION_COMMIT`, now 1ea5c3e,
-  2026-11-26) and newer. FaceFusion v4 is not released, so nobody has an older one installed: when
+- StudioFF supports only the tested FaceFusion v4 commit (`TESTED_FACEFUSION_COMMIT`, now cae3427,
+  2026-12-24) and newer. FaceFusion v4 is not released, so nobody has an older one installed: when
   FaceFusion changes, change StudioFF to match and move the tested commit up. Never add or keep code
   for older FaceFusion commits (Nik, 2026-10-30; restated 2026-11-24).
   Facts StudioFF relies on: the CLI output (`cli.0 ┬ module  message` log lines, `•` progress lines in
   38;5;250/244 colors, `│` tables; the runner turns each log line into `[module] message`, and error,
   console and benchmark parsing read that), and `face_selector.calculate_face_distance` returning 0 to 1.
+  Face maps go by lane: `--face-selector-map "<frame>:<face> to <lane>"` picks the target faces, `--face-swapper-map
+  "<source>:<face> ... to <lane>"` the source faces for them. FaceFusion's own default uses the first source only, so every
+  run with sources passes `source_face_maps` (`face_mapping.py`) to blend them all. A source counts by its place in the
+  whole `-s` list, audio included.
   The Webcam page relies on the web API (`facefusion.py api`, the `started API on` log line, `FACEFUSION_API_KEY`):
   `POST/PUT/DELETE /session`, `GET /capabilities`, `PUT /state` (pixel boost is checked against the default model's
   sizes), `POST /assets?type=source` (64 to 4096 px a side), and the `/stream` WebSocket (subprotocol

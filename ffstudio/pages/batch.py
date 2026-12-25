@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QAbstractItemView, QApplication, QFileDialog, QHBo
 from qfluentwidgets import Action, BodyLabel, CaptionLabel, ComboBox, FluentIcon, Flyout, FlyoutAnimationType, LineEdit, ListItemDelegate, ListWidget, MessageBox, PrimaryPushButton, ProgressBar, PushButton, RoundMenu, SegmentedWidget, SimpleCardWidget, Slider, StrongBodyLabel, SubtitleLabel, TogglePushButton, ToggleToolButton, ToolTipFilter, TransparentPushButton, getFont, isDarkTheme, themeColor
 
 from ffstudio.config import APP_DIR, PREVIEW_DIR, PREVIEW_IMAGE_QUALITY
+from ffstudio.face_mapping import source_face_maps
 from ffstudio.faces import FACE_CHECK_SAMPLES, FACE_GROUPS, MASK_GROUPS, PROBE_STOP_DELAY, FaceProbe, alike_faces, describe_faces, describe_landmarks, describe_mask, face_landmarks, face_tag, faces_text_color, no_face, read_mask
 from ffstudio.media import VideoReader, animation_extension, browse_dir, extension, is_animation, format_length, format_seconds, format_timecode, media_kind, needs_conversion, read_frame, thumbnail, to_pixmap, usable_path, video_length, write_image
 from ffstudio.nsfw import BLOCKED_TITLE, NsfwDialog, link_label, nsfw_link, show_blocked_bar
@@ -1914,7 +1915,7 @@ class BatchPage(SourceSelection, QWidget):
 				pass
 		write_image(frame_path, run_frame)
 		values = self.run_values()
-		values.update({ 'reference_frame_index': 0, 'trim_frame_start': None, 'trim_frame_end': None, 'workflow_mode': 'auto', 'output_image_quality': PREVIEW_IMAGE_QUALITY })
+		values.update({ 'reference_frame_index': 0, 'media_start': None, 'media_end': None, 'workflow_mode': 'auto', 'output_image_quality': PREVIEW_IMAGE_QUALITY })
 		values.update(self.reference_values(item, True))
 		# a single frame has no sound to sync lips to
 		processors = list(values.get('processors') or [])
@@ -1926,6 +1927,7 @@ class BatchPage(SourceSelection, QWidget):
 		image_sources = [ path for path in item.get('sources') if media_kind(path) == 'image' ]
 		if image_sources:
 			args += [ '-s' ] + image_sources
+			values['face_swapper_maps'] = source_face_maps(image_sources)
 		args += [ '-t', frame_path, '-o', output_path ] + self.session.option_args(values)
 		self.display_preview_frame(item, frame)
 		self.preview_run = item
@@ -3195,8 +3197,9 @@ class BatchPage(SourceSelection, QWidget):
 		if item.get('sources'):
 			args += [ '-s' ] + item.get('sources')
 		values = self.run_values()
-		values.update({ 'reference_frame_index': 0, 'trim_frame_start': None, 'trim_frame_end': None })
+		values.update({ 'reference_frame_index': 0, 'media_start': None, 'media_end': None })
 		values.update(self.reference_values(item))
+		values['face_swapper_maps'] = source_face_maps(item.get('sources') or [])
 		script = 'facefusion.py'
 		if is_animation(item.get('target'), item.get('output')):
 			# facefusion has no gif or animated webp support, the helper converts to video and back around the run

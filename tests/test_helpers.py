@@ -16,7 +16,7 @@ from unittest import mock
 from ffstudio import config
 from ffstudio.config import AppConfig, migrate_data_dir
 from ffstudio.environment import is_newer_version
-from ffstudio.face_mapping import SELECTED, face_map, pass_distance, plan_passes
+from ffstudio.face_mapping import SELECTED, pass_distance, person_face_maps, plan_passes, source_face_maps
 from ffstudio.media import VideoReader, format_seconds
 from ffstudio.output_name import build_output, build_output_path, clean_name, expand, unknown_tags
 from ffstudio.runner import PreviewWorker, ProcessRunner
@@ -204,7 +204,9 @@ MAP_SELECTOR_SCHEMA = Schema(
 {
 	'options':
 	{
-		'face_selector_maps': { 'dest': 'face_selector_maps', 'flag': '--face-selector-map', 'group': 'face_selector', 'default': [ 'to 0:0' ], 'multiple': True },
+		'face_selector_maps': { 'dest': 'face_selector_maps', 'flag': '--face-selector-map', 'group': 'face_selector', 'default': [ '0:0 to 0' ], 'multiple': True },
+		'face_swapper_maps': { 'dest': 'face_swapper_maps', 'flag': '--face-swapper-map', 'group': 'face_swapper', 'default': [ '0:0 to 0' ], 'multiple': True },
+		'media_start': { 'dest': 'media_start', 'flag': '--media-start', 'group': 'media_composition', 'type': 'int', 'default': None },
 		'reference_match_distance': { 'dest': 'reference_match_distance', 'flag': '--reference-match-distance', 'group': 'face_selector', 'default': 0.3 },
 		'keep_temp': { 'dest': 'keep_temp', 'flag': '--keep-temp', 'group': 'misc', 'type': 'bool', 'default': False }
 	}
@@ -213,28 +215,49 @@ MAP_SELECTOR_SCHEMA = Schema(
 
 class FaceSelectorMapTest(unittest.TestCase):
 	def test_the_rows_come_back_in_place(self) -> None:
-		self.assertEqual(list(MAP_SELECTOR_SCHEMA.options), [ 'face_selector_maps', 'reference_face_position', 'reference_match_distance', 'reference_frame_index', 'keep_temp' ])
+		self.assertEqual(list(MAP_SELECTOR_SCHEMA.options), [ 'face_selector_maps', 'reference_face_position', 'face_swapper_maps', 'media_start', 'reference_match_distance', 'reference_frame_index', 'keep_temp' ])
 		self.assertEqual([ option.get('dest') for option in MAP_SELECTOR_SCHEMA.group_options('face_selector') ], [ 'reference_face_position', 'reference_match_distance', 'reference_frame_index' ])
 
 	def test_frame_and_position_become_a_map(self) -> None:
 		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, { 'reference_frame_index': 0, 'reference_face_position': 0 }), [])
-		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, { 'reference_frame_index': 12, 'reference_face_position': 1 }), [ '--face-selector-map', 'to 12:1' ])
+		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, { 'reference_frame_index': 12, 'reference_face_position': 1 }), [ '--face-selector-map', '12:1 to 0' ])
 		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, { 'reference_frame_index': 12 }, [ 'misc' ]), [])
 
 	def test_given_maps_win(self) -> None:
-		values = { 'reference_frame_index': 12, 'face_selector_maps': [ '0:0 to 4:1', '1:0 2:0 to 9:0' ], 'reference_match_distance': 0.4 }
-		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, values), [ '--face-selector-map', '0:0 to 4:1', '1:0 2:0 to 9:0', '--reference-match-distance', '0.4' ])
+		values = { 'reference_frame_index': 12, 'face_selector_maps': [ '4:1 to 0', '9:0 to 1' ], 'reference_match_distance': 0.4 }
+		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, values), [ '--face-selector-map', '4:1 to 0', '9:0 to 1', '--reference-match-distance', '0.4' ])
 
 	def test_stored_maps_are_not_kept(self) -> None:
-		# facefusion's own 'to 0:0' left in the options would replace the picked face of every run
-		values = load_values(MAP_SELECTOR_SCHEMA, { 'face_selector_maps': [ 'to 0:0' ], 'reference_face_position': 1 })
+		# facefusion's own '0:0 to 0' left in the options would replace the picked face of every run
+		values = load_values(MAP_SELECTOR_SCHEMA, { 'face_selector_maps': [ '0:0 to 0' ], 'face_swapper_maps': [ '0:0 to 0' ], 'reference_face_position': 1 })
 		self.assertNotIn('face_selector_maps', values)
-		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, values), [ '--face-selector-map', 'to 0:1' ])
+		self.assertNotIn('face_swapper_maps', values)
+		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, values), [ '--face-selector-map', '0:1 to 0' ])
 
-	def test_face_map(self) -> None:
+	def test_person_face_maps(self) -> None:
 		sources = [ 'a.jpg', 'b.jpg', 'c.jpg' ]
-		self.assertEqual(face_map({ 'sources': [ 'b.jpg', 'c.jpg' ], 'frame': 40, 'position': 2 }, sources, True), '1:0 2:0 to 40:2')
-		self.assertEqual(face_map({ 'sources': [ 'a.jpg' ], 'frame': 40, 'position': 0 }, sources, False), '0:0 to 0:0')
+		people = [ { 'sources': [ 'b.jpg', 'c.jpg' ], 'frame': 40, 'position': 2 }, { 'sources': [ 'a.jpg' ], 'frame': 7, 'position': 0 } ]
+		self.assertEqual(person_face_maps(people, sources, True), { 'face_selector_maps': [ '40:2 to 0', '7:0 to 1' ], 'face_swapper_maps': [ '1:0 2:0 to 0', '0:0 to 1' ] })
+		self.assertEqual(person_face_maps(people, sources, False).get('face_selector_maps'), [ '0:2 to 0', '0:0 to 1' ])
+
+	def test_source_face_maps(self) -> None:
+		# every image is blended, by its place in the list, an audio file keeps its place
+		self.assertEqual(source_face_maps([ 'a.jpg', 'b.jpg' ]), [ '0:0 1:0 to 0' ])
+		self.assertEqual(source_face_maps([ 'voice.mp3', 'a.jpg' ]), [ '1:0 to 0' ])
+		self.assertEqual(source_face_maps([ 'voice.mp3' ]), [])
+
+	def test_source_maps_are_passed_to_the_swapper(self) -> None:
+		blend = { 'processors': [ 'face_swapper' ], 'face_swapper_maps': [ '0:0 1:0 to 0' ] }
+		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, blend), [ '--face-swapper-map', '0:0 1:0 to 0' ])
+		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, dict(blend, face_swapper_maps = [ '0:0 to 0' ])), [])
+		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, dict(blend, processors = [ 'face_enhancer' ])), [])
+		self.assertEqual(build_option_args(MAP_SELECTOR_SCHEMA, blend, [ 'face_selector' ]), [])
+
+	def test_trim_rows_keep_their_place_and_name(self) -> None:
+		option = MAP_SELECTOR_SCHEMA.options.get('media_start')
+		self.assertEqual(option.get('group'), 'frame_extraction')
+		self.assertEqual(MAP_SELECTOR_SCHEMA.split_label(option), ('Start', 'Trim frame'))
+		self.assertEqual(config.rename_options({ 'trim_frame_start': 5, 'trim_frame_end': 9 }), { 'media_start': 5, 'media_end': 9 })
 
 
 class FaceMappingTest(unittest.TestCase):

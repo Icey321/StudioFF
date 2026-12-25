@@ -137,11 +137,22 @@ def plan_passes(people : List[Dict[str, Any]], active_images : List[str], source
 	]
 
 
-def face_map(item : Dict[str, Any], sources : List[str], video : bool) -> str:
-	"""one person's --face-selector-map: the largest face of each of their sources, by its place in the run's
-	source list, to their face in their reference frame, a frame of an image target is always 0"""
-	source_faces = ' '.join('%d:0' % sources.index(path) for path in item.get('sources'))
-	return '%s to %d:%d' % (source_faces, item.get('frame') if video else 0, item.get('position'))
+def source_face_maps(sources : List[str]) -> List[str]:
+	"""the --face-swapper-map that blends the largest face of every image in a run's source list, facefusion's own takes
+	the first source only. a face counts by its place in the whole list, audio files included"""
+	pointers = [ '%d:0' % index for index, path in enumerate(sources) if media_kind(path) == 'image' ]
+	return [ '%s to 0' % ' '.join(pointers) ] if pointers else []
+
+
+def person_face_maps(items : List[Dict[str, Any]], sources : List[str], video : bool) -> Dict[str, List[str]]:
+	"""the maps that swap several people in one run, each person has a lane of their own: --face-selector-map puts their
+	face in their reference frame on it, --face-swapper-map the largest face of each of their sources, by its place in the
+	run's source list. a frame of an image target is always 0"""
+	return\
+	{
+		'face_selector_maps': [ '%d:%d to %d' % (item.get('frame') if video else 0, item.get('position'), lane) for lane, item in enumerate(items) ],
+		'face_swapper_maps': [ '%s to %d' % (' '.join('%d:0' % sources.index(path) for path in item.get('sources')), lane) for lane, item in enumerate(items) ]
+	}
 
 
 class PersonRow(QWidget):

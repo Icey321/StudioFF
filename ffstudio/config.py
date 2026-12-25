@@ -37,7 +37,10 @@ def replace_path_prefix(value : Any, old_prefix : str, new_prefix : str) -> Any:
 RENAMED_OPTIONS =\
 {
 	# facefusion v4 1ea5c3e, 2026-11-26
-	'reference_face_distance': 'reference_match_distance'
+	'reference_face_distance': 'reference_match_distance',
+	# facefusion v4 cae3427, 2026-12-24
+	'trim_frame_start': 'media_start',
+	'trim_frame_end': 'media_end'
 }
 
 

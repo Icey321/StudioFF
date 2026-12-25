@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentIcon, MessageBox, PrimaryPushButton, SimpleCardWidget, SubtitleLabel, TogglePushButton, ToolTipFilter, TransparentPushButton, isDarkTheme
 
 from ffstudio.config import DATA_DIR
+from ffstudio.face_mapping import source_face_maps
 from ffstudio.media import browse_dir, format_seconds, media_kind
 from ffstudio.pages.setup import SYSTEM_GROUPS
 from ffstudio.pages.studio import LOCK_DRIVERS, SettingsColumn, SourceCard, SourceSelection, elastic
@@ -348,7 +349,9 @@ class WebcamPage(SourceSelection, QWidget):
 				self.set_status('Loading the models…')
 		if self.sources_changed:
 			self.sources_changed = False
-			self.client.set_sources(self.upload_sources(), lambda: self.client.set_state(values))
+			sources = self.upload_sources()
+			values['face_swapper_maps'] = source_face_maps(sources)
+			self.client.set_sources(sources, lambda: self.client.set_state(values))
 		elif values:
 			self.client.set_state(values)
 
@@ -596,7 +599,9 @@ class WebcamPage(SourceSelection, QWidget):
 		if not self.starting:
 			return
 		self.set_status('Handing FaceFusion the source faces and options…')
-		self.client.open(base_url, self.server.api_key, self.upload_sources(), self.session.option_values(self.run_values()))
+		sources = self.upload_sources()
+		values = dict(self.session.option_values(self.run_values()), face_swapper_maps = source_face_maps(sources))
+		self.client.open(base_url, self.server.api_key, sources, values)
 
 	def on_stream_opened(self) -> None:
 		self.starting = False

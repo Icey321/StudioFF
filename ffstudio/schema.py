@@ -24,8 +24,14 @@ GROUP_TITLES : Dict[str, str] =\
 	'misc': 'Misc'
 }
 # options the UI drives through dedicated controls instead of generic option rows
-MANAGED_OPTIONS = [ 'config_path', 'source_paths', 'target_path', 'output_path', 'processors', 'face_selector_maps' ]
-# facefusion picks the reference face with --face-selector-map "to <frame>:<position>",
+MANAGED_OPTIONS = [ 'config_path', 'source_paths', 'target_path', 'output_path', 'processors', 'face_selector_maps', 'face_swapper_maps' ]
+# the trim rows are shown with the frame extraction ones, facefusion has them in a group of their own
+SHOWN_GROUPS =\
+{
+	'media_start': 'frame_extraction',
+	'media_end': 'frame_extraction'
+}
+# facefusion picks the reference face with --face-selector-map "<frame>:<position> to <lane>",
 # these two keep their rows and are turned into that map. the position counts the faces largest first
 MAP_OPTIONS =\
 {
@@ -43,6 +49,8 @@ SHORT_LABELS =\
 # labels named in plainer words than facefusion's, the option is still passed by its own name
 RENAMED_LABELS =\
 {
+	'media_start': 'trim_frame_start',
+	'media_end': 'trim_frame_end',
 	'face_editor_mouth_grim': 'face_editor_mouth_grin',
 	'face_editor_head_pitch': 'face_editor_head_tilt_vertical',
 	'face_editor_head_yaw': 'face_editor_head_turn',
@@ -67,7 +75,7 @@ class Schema:
 		self.options : Dict[str, Dict[str, Any]] = data.get('options', {})
 		self.dependencies : Dict[str, Dict[str, Any]] = data.get('dependencies', {})
 		self.processors : List[str] = data.get('processors', [])
-		self.options = move_options(add_map_options(self.options))
+		self.options = move_options(add_map_options(regroup_options(self.options)))
 
 	@staticmethod
 	def load(path : str = SCHEMA_FILE) -> Optional['Schema']:
@@ -133,6 +141,11 @@ class Schema:
 		return list(dict.fromkeys(dependency.get('driver') for dependency in self.dependencies.values()))
 
 
+def regroup_options(options : Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+	"""the options with the SHOWN_GROUPS rows in the group they are shown in"""
+	return { dest: dict(option, group = SHOWN_GROUPS.get(dest)) if dest in SHOWN_GROUPS else option for dest, option in options.items() }
+
+
 def add_map_options(options : Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
 	"""the options with the reference frame and position rows back in their old places, they have no flag of their own"""
 	added : Dict[str, Dict[str, Any]] = {}
@@ -154,13 +167,22 @@ def move_options(options : Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any
 
 
 def face_map_args(values : Dict[str, Any]) -> List[str]:
-	"""--face-selector-map from the given maps, or from the reference frame and position, nothing for facefusion's own 'to 0:0'"""
+	"""--face-selector-map from the given maps, or from the reference frame and position, nothing for facefusion's own '0:0 to 0'"""
 	maps = list(values.get('face_selector_maps') or [])
 	frame = int(values.get('reference_frame_index') or 0)
 	position = int(values.get('reference_face_position') or 0)
 	if not maps and (frame, position) != (0, 0):
-		maps = [ 'to %d:%d' % (frame, position) ]
+		maps = [ '%d:%d to 0' % (frame, position) ]
 	return [ '--face-selector-map' ] + maps if maps else []
+
+
+def source_map_args(schema : Schema, values : Dict[str, Any]) -> List[str]:
+	"""--face-swapper-map from the given maps, nothing when face swapper is off or for facefusion's own '0:0 to 0', the first source"""
+	maps = list(values.get('face_swapper_maps') or [])
+	active_processors = values.get('processors') or schema.options.get('processors', {}).get('default') or []
+	if 'face_swapper' not in active_processors or maps == [ '0:0 to 0' ]:
+		return []
+	return [ '--face-swapper-map' ] + maps if maps else []
 
 
 def format_value(value : Any) -> List[str]:
@@ -213,6 +235,8 @@ def build_option_args(schema : Schema, values : Dict[str, Any], groups : Optiona
 
 	if groups is None or 'face_selector' in groups:
 		args.extend(face_map_args(values))
+	if groups is None or 'face_swapper' in groups:
+		args.extend(source_map_args(schema, values))
 	for dest, value in effective_option_values(schema, values, groups).items():
 		option = schema.options.get(dest)
 		if option.get('type') == 'bool':

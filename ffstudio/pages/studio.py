@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QSizePolicy
 from qfluentwidgets import Action, BodyLabel, CaptionLabel, FlowLayout, FluentIcon, Flyout, FlyoutAnimationType, FlyoutViewBase, IconWidget, IndeterminateProgressBar, InfoBarIcon, LineEdit, MessageBox, PrimaryPushButton, ProgressBar, PushButton, RoundMenu, ScrollArea, SearchLineEdit, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, Slider, StrongBodyLabel, SubtitleLabel, TogglePushButton, ToolTipFilter, TransparentPushButton, TransparentToolButton, getFont, themeColor
 
 from ffstudio.config import APP_DIR, DATA_DIR, PREVIEW_DIR, PREVIEW_IMAGE_QUALITY
-from ffstudio.face_mapping import FACE_PROCESSORS, FRAME_PROCESSORS, GROUP_PREFIX, LEAVE, PEOPLE_FILE, SELECTED, FaceMappingCard, box_overlap, face_map, group_images, group_value, is_kept, is_mapped, merge_people, people_dir, person_color, person_name, plan_passes
+from ffstudio.face_mapping import FACE_PROCESSORS, FRAME_PROCESSORS, GROUP_PREFIX, LEAVE, PEOPLE_FILE, SELECTED, FaceMappingCard, box_overlap, group_images, group_value, is_kept, is_mapped, merge_people, people_dir, person_color, person_face_maps, person_name, plan_passes, source_face_maps
 from ffstudio.faces import FACE_CHECK_SAMPLES, FACE_GROUPS, MASK_GROUPS, PROBE_STOP_DELAY, FaceProbe, alike_faces, describe_faces, describe_landmarks, describe_mask, face_landmarks, face_tag, faces_text_color, no_face, read_mask
 from ffstudio.media import VideoReader, animation_extension, browse_dir, is_animated_webp, is_animation, format_length, format_seconds, format_timecode, media_kind, needs_conversion, read_frame, read_image, split_faces, thumbnail, to_pixmap, usable_path, write_image
 from ffstudio.nsfw import BLOCKED_STATUS, NsfwDialog, describe_result, link_label, nsfw_link, show_blocked_bar
@@ -805,9 +805,9 @@ class TargetCard(SimpleCardWidget):
 		self.reference_button = PushButton(FluentIcon.PEOPLE, 'Use as reference frame', self.frame_tools)
 		self.reference_button.clicked.connect(self.use_reference_frame)
 		self.trim_start_button = PushButton(FluentIcon.CUT, 'Trim start', self.frame_tools)
-		self.trim_start_button.clicked.connect(lambda: self.set_trim('trim_frame_start'))
+		self.trim_start_button.clicked.connect(lambda: self.set_trim('media_start'))
 		self.trim_end_button = PushButton(FluentIcon.CUT, 'Trim end', self.frame_tools)
-		self.trim_end_button.clicked.connect(lambda: self.set_trim('trim_frame_end'))
+		self.trim_end_button.clicked.connect(lambda: self.set_trim('media_end'))
 		self.trim_clear_button = tool_button(FluentIcon.CANCEL, 'Clear trim', self.frame_tools)
 		self.trim_clear_button.clicked.connect(self.clear_trim)
 		self.marker_label = CaptionLabel('', self.frame_tools)
@@ -1009,13 +1009,13 @@ class TargetCard(SimpleCardWidget):
 		self.page.session.set_value(dest, self.current_frame_index())
 
 	def clear_trim(self) -> None:
-		self.page.session.set_value('trim_frame_start', None)
-		self.page.session.set_value('trim_frame_end', None)
+		self.page.session.set_value('media_start', None)
+		self.page.session.set_value('media_end', None)
 
 	def refresh_markers(self) -> None:
 		values = self.page.session.values
 		parts = [ 'Reference #%s' % (values.get('reference_frame_index') or 0) ]
-		start, end = values.get('trim_frame_start'), values.get('trim_frame_end')
+		start, end = values.get('media_start'), values.get('media_end')
 		if start is not None or end is not None:
 			parts.append('Trim %s → %s' % ('start' if start is None else '#%d' % start, 'end' if end is None else '#%d' % end))
 		self.marker_label.setText('   ·   '.join(parts))
@@ -1652,8 +1652,8 @@ class StudioPage(SourceSelection, QWidget):
 			return
 		if path != self.target_path:
 			self.session.set_value('reference_frame_index', 0)
-			self.session.set_value('trim_frame_start', None)
-			self.session.set_value('trim_frame_end', None)
+			self.session.set_value('media_start', None)
+			self.session.set_value('media_end', None)
 			self.target_blocked_status = ''
 		self.target_path = path
 		self.content_result = None
@@ -1755,11 +1755,11 @@ class StudioPage(SourceSelection, QWidget):
 	def on_value_changed(self, dest : str, _ : object) -> None:
 		if dest == 'workflow_strategy' and not self.run_active():
 			self.refresh_stage_bar()
-		if self.session.schema and self.session.schema.options.get(dest, {}).get('group') not in LIVE_IGNORED_GROUPS and dest not in [ 'reference_frame_index', 'trim_frame_start', 'trim_frame_end' ]:
+		if self.session.schema and self.session.schema.options.get(dest, {}).get('group') not in LIVE_IGNORED_GROUPS and dest not in [ 'reference_frame_index', 'media_start', 'media_end' ]:
 			self.schedule_live_preview()
 		if dest == 'processors' or dest.endswith('_model'):
 			self.refresh_name_preview()
-		if dest in [ 'reference_frame_index', 'trim_frame_start', 'trim_frame_end' ]:
+		if dest in [ 'reference_frame_index', 'media_start', 'media_end' ]:
 			self.target_card.refresh_markers()
 		if dest == 'reference_frame_index' or self.session.schema and self.session.schema.options.get(dest, {}).get('group') in FACE_GROUPS + MASK_GROUPS:
 			self.schedule_face_scan()
@@ -1971,7 +1971,7 @@ class StudioPage(SourceSelection, QWidget):
 		if not folder_is_writable(os.path.dirname(output_path)):
 			self.session.notify.emit('error', 'Cannot save to this folder', 'StudioFF cannot save to %s. Choose another output folder, such as Videos or Documents.' % os.path.dirname(output_path))
 			return
-		info = { 'target': self.target_path, 'trim_start': int(self.session.values.get('trim_frame_start') or 0), 'tag': self.run_tag(False) }
+		info = { 'target': self.target_path, 'trim_start': int(self.session.values.get('media_start') or 0), 'tag': self.run_tag(False) }
 		made = self.known_output(info.get('tag'))
 		if made:
 			box = MessageBox('Already Made', '%s was made with these settings already. Make it again?' % os.path.basename(made.get('output')), self.window())
@@ -1996,7 +1996,7 @@ class StudioPage(SourceSelection, QWidget):
 			args += [ '-s' ] + self.active_sources()
 		task = 'Processing ' + os.path.basename(self.target_path)
 		# Face Mapping leaving everyone unchanged keeps the face processors out of the run
-		values = dict(self.session.values, processors = self.run_processors())
+		values = dict(self.session.values, processors = self.run_processors(), face_swapper_maps = source_face_maps(self.active_sources()))
 		if is_animation(self.target_path, output_path):
 			# facefusion has no gif or animated webp support, the helper converts to video and back around the run
 			work_dir = os.path.join(PREVIEW_DIR, 'gif')
@@ -2181,7 +2181,7 @@ class StudioPage(SourceSelection, QWidget):
 			self.start_chain(passes, frame_path, output_path, info, preview = True)
 			return
 		values = dict(self.session.values)
-		values.update({ 'reference_frame_index': 0, 'trim_frame_start': None, 'trim_frame_end': None, 'workflow_mode': 'auto', 'output_image_quality': PREVIEW_IMAGE_QUALITY })
+		values.update({ 'reference_frame_index': 0, 'media_start': None, 'media_end': None, 'workflow_mode': 'auto', 'output_image_quality': PREVIEW_IMAGE_QUALITY })
 		# a single frame has no sound to sync lips to
 		processors = self.run_processors()
 		values['processors'] = [ processor for processor in processors if processor != 'lip_syncer' ]
@@ -2196,6 +2196,7 @@ class StudioPage(SourceSelection, QWidget):
 		image_sources = [ path for path in self.active_sources() if media_kind(path) == 'image' ]
 		if image_sources:
 			args += [ '-s' ] + image_sources
+			values['face_swapper_maps'] = source_face_maps(image_sources)
 		args += [ '-t', frame_path, '-o', output_path ] + self.session.option_args(values)
 		self.pending_output = output_path
 		self.pending_info = info
@@ -2226,7 +2227,7 @@ class StudioPage(SourceSelection, QWidget):
 		values = { dest: value for dest, value in self.session.values.items() if schema.options.get(dest, {}).get('group') not in ignored }
 		if preview:
 			# a preview runs on its one frame, untrimmed
-			for dest in [ 'reference_frame_index', 'trim_frame_start', 'trim_frame_end' ]:
+			for dest in [ 'reference_frame_index', 'media_start', 'media_end' ]:
 				values.pop(dest, None)
 		data = { 'preview': preview, 'target': file_stamp(self.target_path), 'sources': [ file_stamp(path) for path in self.active_sources() ], 'values': values, 'passes': self.mapping_passes() }
 		if preview:
@@ -2846,8 +2847,8 @@ class StudioPage(SourceSelection, QWidget):
 		start = end = None
 		if media_kind(self.target_path) == 'video':
 			# a later pass works on the trimmed output, so the reference frames have to be inside the trim
-			start = self.session.values.get('trim_frame_start')
-			end = self.session.values.get('trim_frame_end')
+			start = self.session.values.get('media_start')
+			end = self.session.values.get('media_end')
 		# a gif is searched in the video its runs work on, so the reference frames are the ones the runs see
 		path = self.session.facefusion_video(self.target_path)
 		if not path:
@@ -2915,8 +2916,8 @@ class StudioPage(SourceSelection, QWidget):
 	def start_chain(self, passes : List[dict], target : str, output_path : str, info : dict, preview : bool) -> None:
 		"""finds each mapped person in the target first, then runs the steps that swap them"""
 		video = not preview and media_kind(target) == 'video'
-		trim_start = int(self.session.values.get('trim_frame_start') or 0) if video else 0
-		trim_end = self.session.values.get('trim_frame_end')
+		trim_start = int(self.session.values.get('media_start') or 0) if video else 0
+		trim_end = self.session.values.get('media_end')
 		for item in passes:
 			if not item.get('many') and video and (item.get('frame') < trim_start or trim_end is not None and item.get('frame') >= trim_end):
 				self.session.notify.emit('warning', 'Face Mapping', "%s's reference frame #%d is outside the trimmed part. Look for people again with the refresh button." % (item.get('label'), item.get('frame')))
@@ -3137,7 +3138,7 @@ class StudioPage(SourceSelection, QWidget):
 		preview = chain.get('preview')
 		values = dict(self.session.values)
 		if preview:
-			values.update({ 'reference_frame_index': 0, 'trim_frame_start': None, 'trim_frame_end': None, 'workflow_mode': 'auto', 'output_image_quality': PREVIEW_IMAGE_QUALITY })
+			values.update({ 'reference_frame_index': 0, 'media_start': None, 'media_end': None, 'workflow_mode': 'auto', 'output_image_quality': PREVIEW_IMAGE_QUALITY })
 		processors = list(values.get('processors') or [])
 		sources = list(item.get('sources') or [])
 		target = chain.get('target')
@@ -3145,11 +3146,12 @@ class StudioPage(SourceSelection, QWidget):
 		audio = [ path for path in self.active_sources() if media_kind(path) == 'audio' ] if chain.get('video') else []
 		if not chain.get('video'):
 			processors = [ processor for processor in processors if processor != 'lip_syncer' ]
+		values['face_swapper_maps'] = source_face_maps(sources)
 		if kind == 'finish':
 			# the combined passes get the whole frame processors, already trimmed and scaled
 			target = chain.get('steps')[chain.get('index') - 1].get('output')
 			processors = step.get('processors')
-			values.update({ 'trim_frame_start': None, 'trim_frame_end': None, 'output_video_scale': 1.0, 'output_image_scale': 1.0 })
+			values.update({ 'media_start': None, 'media_end': None, 'output_video_scale': 1.0, 'output_image_scale': 1.0 })
 			sources = []
 			audio = []
 		else:
@@ -3161,7 +3163,7 @@ class StudioPage(SourceSelection, QWidget):
 			if step.get('items'):
 				# one source list for everyone, each person's map takes the largest face of their own sources
 				sources = list(dict.fromkeys(path for other in step.get('items') for path in other.get('sources')))
-				values.update({ 'face_selector_mode': 'reference', 'face_selector_maps': [ face_map(other, sources, chain.get('video')) for other in step.get('items') ] })
+				values.update(person_face_maps(step.get('items'), sources, chain.get('video')), face_selector_mode = 'reference')
 				if preview:
 					values['reference_match_distance'] = PREVIEW_MAP_DISTANCE
 			elif item.get('many'):
@@ -3198,8 +3200,8 @@ class StudioPage(SourceSelection, QWidget):
 		self.check_target_is_frame = target != self.target_path
 		trim_start = trim_end = None
 		if media_kind(target) == 'video':
-			trim_start = self.session.values.get('trim_frame_start')
-			trim_end = self.session.values.get('trim_frame_end')
+			trim_start = self.session.values.get('media_start')
+			trim_end = self.session.values.get('media_end')
 		self.session.run_content_check('studio', [ target ], trim_start, trim_end)
 
 	def on_content_checked(self, owner : str, results : list, exit_code : int) -> None:
@@ -3270,8 +3272,8 @@ class StudioPage(SourceSelection, QWidget):
 			return
 		start = end = None
 		if media_kind(self.target_path) == 'video':
-			start = self.session.values.get('trim_frame_start')
-			end = self.session.values.get('trim_frame_end')
+			start = self.session.values.get('media_start')
+			end = self.session.values.get('media_end')
 		path = self.session.facefusion_video(self.target_path)
 		if not path:
 			self.status_label.setText('Face check failed')

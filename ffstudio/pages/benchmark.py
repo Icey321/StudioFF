@@ -409,7 +409,7 @@ class BenchmarkPage(QWidget):
 			return
 		values = dict(self.session.values)
 		# studio's trim and reference frame belong to its own target, not to the example videos
-		values.update({ 'processors': settings.get('processors'), 'trim_frame_start': None, 'trim_frame_end': None, 'reference_frame_index': 0 })
+		values.update({ 'processors': settings.get('processors'), 'media_start': None, 'media_end': None, 'reference_frame_index': 0 })
 		if 'face_swapper' in settings.get('processors') and settings.get('swapper_model'):
 			values['face_swapper_model'] = settings.get('swapper_model')
 			# options whose choices follow the model (pixel boost) fall back to the model's default when studio's value does not fit

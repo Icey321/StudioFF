@@ -21,7 +21,7 @@ NO_REFERENCE_REASON = 'No reference face on a live webcam'
 NOT_USED_REASON = 'Not used for the webcam'
 # groups and options that only make or read a file
 NOT_USED_GROUPS = [ 'paths', 'frame_extraction', 'output_creation', 'voice_extractor', 'jobs', 'workflow' ]
-NOT_USED_OPTIONS = [ 'trim_frame_start', 'trim_frame_end', 'temp_frame_format', 'keep_temp' ]
+NOT_USED_OPTIONS = [ 'media_start', 'media_end', 'temp_frame_format', 'keep_temp' ]
 # processors a camera picture without sound cannot use
 NO_AUDIO_PROCESSORS = [ 'lip_syncer' ]
 

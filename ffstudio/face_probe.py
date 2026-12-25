@@ -163,11 +163,12 @@ def scan(request : dict, model_keys : set) -> dict:
 
 	# results are cached per frame, a changed setting has to detect again
 	face_store.clear()
-	# get_static_faces keeps the faces in the store, so select_faces below reuses them instead of detecting again
+	# get_static_faces keeps the faces in the store, so select_target_face_set below reuses them instead of detecting again
 	faces = get_static_faces([ frame ])
 	# every reference face of the map is in the one reference frame the request gives
-	pointers = [ pointer for face_map in face_selector.decode_face_selector_maps(state_manager.get_item('face_selector_maps')) for pointer in face_map.get('reference_face_pointers') ]
-	selected = face_selector.select_faces([ reference_frame ] * len(pointers), source_frames, [ frame ])[1]
+	pointers = face_selector.collect_face_pointers(face_selector.decode_face_pointer_set(state_manager.get_item('face_selector_maps')))
+	target_face_set = face_selector.select_target_face_set([ reference_frame ] * len(pointers), source_frames, [ frame ])
+	selected = [ face for lane_faces in target_face_set.values() for face in lane_faces ]
 	reference_position = pointers[0].get('face_position') if pointers else 0
 	mode = state_manager.get_item('face_selector_mode')
 	result['mode'] = mode

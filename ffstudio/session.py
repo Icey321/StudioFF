@@ -92,8 +92,8 @@ def load_values(schema : Optional[Schema], stored : Dict[str, Any]) -> Dict[str,
 	values : Dict[str, Any] = {}
 	if schema:
 		for dest, option in schema.options.items():
-			# a run sets its own face maps, facefusion's 'to 0:0' kept here would replace the reference position of every run
-			if dest == 'face_selector_maps':
+			# a run sets its own face maps, facefusion's '0:0 to 0' kept here would replace the reference position of every run
+			if dest in [ 'face_selector_maps', 'face_swapper_maps' ]:
 				continue
 			values[dest] = stored.get(dest, option.get('default'))
 		# one processor is always on, a list saved empty before that rule starts again on facefusion's own, face swapper

@@ -108,7 +108,7 @@ WEIGHTED_ENHANCERS = [ 'codeformer' ]
 # the video encoders facefusion passes a preset to
 PRESET_ENCODERS = [ 'libx264', 'libx264rgb', 'libx265', 'h264_nvenc', 'hevc_nvenc', 'h264_amf', 'hevc_amf', 'h264_qsv', 'hevc_qsv' ]
 # options an image to image run does not read, and the ones only it reads
-VIDEO_OPTIONS = [ 'trim_frame_start', 'trim_frame_end', 'temp_frame_format', 'temp_pixel_format', 'target_frame_amount', 'face_tracker_score', 'workflow_strategy', 'output_audio_encoder', 'output_audio_quality', 'output_audio_volume', 'output_audio_fps', 'output_video_encoder', 'output_video_preset', 'output_video_quality', 'output_video_scale', 'output_video_fps' ]
+VIDEO_OPTIONS = [ 'media_start', 'media_end', 'temp_frame_format', 'temp_pixel_format', 'target_frame_amount', 'face_tracker_score', 'workflow_strategy', 'output_audio_encoder', 'output_audio_quality', 'output_audio_volume', 'output_audio_fps', 'output_video_encoder', 'output_video_preset', 'output_video_quality', 'output_video_scale', 'output_video_fps' ]
 IMAGE_OPTIONS = [ 'output_image_quality', 'output_image_scale' ]
 
 
