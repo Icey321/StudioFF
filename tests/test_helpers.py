@@ -25,7 +25,7 @@ from ffstudio.schema import Schema, build_option_args, effective_option_values
 from ffstudio.session import OptionStore, load_values
 from ffstudio.stream_client import FrameGate, allowed_api_keys, api_state_values, upload_ready_path
 from ffstudio.webcam_options import webcam_locks
-from ffstudio import video_export
+from ffstudio import video_export, video_images
 from ffstudio.video_clips import CutList, PictureEdit
 from ffstudio.updater import APP_ROOT, RETIRED_FILES, download_release
 
@@ -576,6 +576,62 @@ class VideoExportTest(unittest.TestCase):
 
 	def length(self, path : str, stream : str) -> float:
 		return float(subprocess.run([ shutil.which('ffprobe'), '-v', 'error', '-select_streams', stream, '-show_entries', 'stream=duration', '-of', 'csv=p=0', path ], capture_output = True, text = True).stdout)
+
+	def test_images(self) -> None:
+		self.read_levels()
+		image = os.path.join(self.folder, 'photo.png')
+		cv2.imwrite(image, numpy.full((48, 64, 3), 200, numpy.uint8))
+		options = { 'format': 'mp4', 'quality': 'high', 'size': None, 'fps': None, 'sound': True, 'copy': False }
+		still = self.clip((0, 30), path = image, file = image, still = True, zoom = 'in', frames = 30, audio = False)
+		job = { 'kind': 'video', 'options': options, 'clips': [ still, self.clip((0, 20)) ], 'join': { 'style': 'cut' } }
+		self.assertFalse(video_export.can_copy(dict(job, clips = [ still ])))
+		path = self.run_job(job, 'slides.mp4')
+		self.assertEqual(len(self.frame_numbers(path)), 50)
+		self.assertAlmostEqual(self.length(path, 'a:0'), self.length(path, 'v:0'), delta = 0.03)
+		self.assertAlmostEqual(video_export.zoom_at(still, 1), 1 + video_export.ZOOM_SPEED * 1.001, 4)
+		# numbered images, with a percent sign in the name
+		run = [ os.path.join(self.folder, '100%% frame%d.png' % (index + 8)) for index in range(6) ]
+		for index, frame_path in enumerate(run):
+			cv2.imwrite(frame_path, numpy.full((48, 64, 3), 40 * index, numpy.uint8))
+		self.assertEqual(video_images.numbered_run(run[::-1]), run)
+		self.assertEqual(video_images.numbered_run(run[:2] + run[3:]), [])
+		self.assertEqual(video_images.find_runs([ image ] + run), [ [ image ], run ])
+		sequence = self.clip((1, 5), path = run[0], sequence = video_images.run_pattern(run), frames = 6, audio = False)
+		path = self.run_job(dict(job, clips = [ sequence ]), 'run.mp4')
+		reader = cv2.VideoCapture(path)
+		levels = [ round(float(reader.read()[1].mean()) / 40) for _ in range(4) ]
+		self.assertFalse(reader.read()[0])
+		reader.release()
+		self.assertEqual(levels, [ 1, 2, 3, 4 ])
+
+	def test_side_by_side(self) -> None:
+		self.read_levels()
+		options = { 'format': 'mp4', 'quality': 'high', 'size': None, 'fps': None, 'sound': True, 'copy': False }
+		for layout, size in [ ('side', (128, 48)), ('stack', (64, 96)), ('split', (64, 48)) ]:
+			side = { 'path': self.source, 'fps': 30000 / 1001, 'width': 64, 'height': 48, 'hdr': False, 'start': 10 * 1001 / 30000, 'layout': layout, 'first': 'original', 'names': False }
+			job = { 'kind': 'video', 'options': options, 'clips': [ self.clip((0, 5), (20, 21), side = side) ] }
+			video_export.write_files(job, self.folder)
+			reader = cv2.VideoCapture(self.run_job(job, layout + '.mp4'))
+			frames = []
+			while True:
+				success, frame = reader.read()
+				if not success:
+					break
+				frames.append(frame)
+			reader.release()
+			self.assertEqual((frames[0].shape[1], frames[0].shape[0]), size)
+			self.assertEqual([ self.number(frame[-10:, -10:]) for frame in frames ], [ 0, 1, 2, 3, 4, 20 ])
+			self.assertEqual([ self.number(frame[:10, :10]) for frame in frames ], [ 10, 11, 12, 13, 14, 30 ])
+
+	def test_steady_with_something_drawn(self) -> None:
+		# with colors ffmpeg picked itself this crashed it
+		self.read_levels()
+		image = os.path.join(self.folder, 'item0.png')
+		cv2.imwrite(image, numpy.full((10, 10, 4), 255, numpy.uint8))
+		job = self.job('video', 0, 50, format = 'mp4', quality = 'high', size = None, fps = None, sound = True, copy = False)
+		job['clips'][0]['steady'] = 'medium'
+		job['items'] = [ { 'kind': 'logo', 'shows': 'whole', 'x': 0.5, 'y': 0.5, 'size': 0.2 } ]
+		self.assertEqual(len(self.frame_numbers(self.run_job(job, 'steady.mp4'))), 50)
 
 	def test_cut_out_and_joined(self) -> None:
 		self.read_levels()

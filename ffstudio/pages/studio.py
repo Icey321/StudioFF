@@ -2278,7 +2278,7 @@ class StudioPage(SourceSelection, QWidget):
 			return
 		remembered = dict(self.session.config.get('studio_finished') or {})
 		remembered.pop(tag, None)
-		remembered[tag] = { 'output': path, 'trim_start': info.get('trim_start', 0) }
+		remembered[tag] = { 'output': path, 'trim_start': info.get('trim_start', 0), 'target': info.get('target') or '' }
 		while len(remembered) > STUDIO_FINISHED:
 			remembered.pop(next(iter(remembered)))
 		self.session.config.set('studio_finished', remembered)

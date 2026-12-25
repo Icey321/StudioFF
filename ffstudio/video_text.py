@@ -130,6 +130,48 @@ def item_image(item : Dict[str, Any], size : Tuple[int, int]) -> QImage:
 	return image
 
 
+def paint_names(painter : QPainter, side : Dict[str, Any], area : QRectF) -> None:
+	"""Original and Result in the corners of two pictures side by side, and the line between two halves of one"""
+	painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+	layout = side.get('layout')
+	one = QRectF(area.left(), area.top(), area.width() / (2 if layout == 'side' else 1), area.height() / (2 if layout == 'stack' else 1))
+	short = min(one.width(), one.height())
+	if layout == 'split':
+		painter.fillRect(QRectF(area.center().x() - short * 0.0025, area.top(), short * 0.005, area.height()), QColor(255, 255, 255))
+	if not side.get('names'):
+		return
+	height, room = short * 0.085, short * 0.03
+	scale = height * 0.44 / FONT_PIXELS
+	font = text_font(True)
+	names = [ 'Original', 'Result' ] if side.get('first') != 'result' else [ 'Result', 'Original' ]
+	for index, name in enumerate(names):
+		width = (QFontMetricsF(font).horizontalAdvance(name) * scale) + height * 0.6
+		left, top = area.left() + room, area.top() + room
+		if index and layout == 'split':
+			left = area.right() - room - width
+		elif index:
+			left, top = left + (one.width() if layout == 'side' else 0), top + (one.height() if layout == 'stack' else 0)
+		painter.setPen(Qt.PenStyle.NoPen)
+		painter.setBrush(BOX_COLOR)
+		painter.drawRoundedRect(QRectF(left, top, width, height), height * 0.15, height * 0.15)
+		painter.save()
+		painter.translate(left, top)
+		painter.scale(scale, scale)
+		painter.setFont(font)
+		painter.setPen(QColor(255, 255, 255))
+		painter.drawText(QRectF(0, 0, width / scale, height / scale), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextDontClip, name)
+		painter.restore()
+
+
+def names_image(side : Dict[str, Any], size : Tuple[int, int]) -> QImage:
+	image = QImage(size[0], size[1], QImage.Format.Format_ARGB32_Premultiplied)
+	image.fill(Qt.GlobalColor.transparent)
+	painter = QPainter(image)
+	paint_names(painter, side, QRectF(image.rect()))
+	painter.end()
+	return image
+
+
 # subtitles
 
 def read_subtitles(path : str) -> List[Tuple[float, float, str]]:

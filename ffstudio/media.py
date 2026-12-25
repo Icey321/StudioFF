@@ -386,6 +386,13 @@ class VideoReader:
 		self.last_frame = frame if success else None
 		return self.last_frame
 
+	def follow(self, frame_index : int) -> Optional[numpy.ndarray]:
+		"""reads a frame while a video plays: a few left out are passed over, which is quicker than a jump"""
+		if 0 < frame_index - self.position <= 60 and self.position >= 0:
+			while self.position < frame_index and self.capture.grab():
+				self.position += 1
+		return self.read(frame_index)
+
 	def release(self) -> None:
 		self.capture.release()
 
