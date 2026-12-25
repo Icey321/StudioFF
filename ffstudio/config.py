@@ -121,6 +121,9 @@ DEFAULT_CONFIG : Dict[str, Any] =\
 	'batch': {},
 	# the Video Editor page: its options by tab, and where it saves ('' is the edited folder in the output folder)
 	'editor': {},
+	# how clips are joined and which groups of the Edit tab are open, and the tab that was last open
+	'editor_edit': {},
+	'editor_tab': 'edit',
 	'editor_output_dir': '',
 	'editor_muted': False,
 	'last_editor_folder': ''

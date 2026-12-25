@@ -26,6 +26,7 @@ from ffstudio.session import OptionStore, load_values
 from ffstudio.stream_client import FrameGate, allowed_api_keys, api_state_values, upload_ready_path
 from ffstudio.webcam_options import webcam_locks
 from ffstudio import video_export
+from ffstudio.video_clips import CutList, PictureEdit
 from ffstudio.updater import APP_ROOT, RETIRED_FILES, download_release
 
 # facefusion's progress line and log line, as clis/cli_progress.py and clis/cli_formatter.py write them
@@ -538,7 +539,10 @@ class VideoExportTest(unittest.TestCase):
 		subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', '64x48', '-r', '30000/1001', '-i', '-', '-f', 'lavfi', '-i', 'sine=duration=2', '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'aac', self.source ], input = frames, check = True)
 
 	def job(self, kind : str, start : int, end : int, **options) -> dict:
-		return { 'path': self.source, 'kind': kind, 'options': options, 'start': start, 'end': end, 'frames': self.FRAMES, 'fps': 30000 / 1001, 'width': 64, 'height': 48, 'hdr': False }
+		return { 'kind': kind, 'options': options, 'clips': [ self.clip((start, end)) ] }
+
+	def clip(self, *parts, **changes) -> dict:
+		return dict({ 'path': self.source, 'parts': list(parts), 'frames': self.FRAMES, 'fps': 30000 / 1001, 'width': 64, 'height': 48, 'hdr': False, 'audio': True, 'rotate': 0, 'flip_h': False, 'flip_v': False, 'crop': None }, **changes)
 
 	def run_job(self, job : dict, name : str) -> str:
 		target = os.path.join(self.folder, name)
@@ -564,11 +568,68 @@ class VideoExportTest(unittest.TestCase):
 		# limited range video comes out as full range pixels
 		return round((float(frame.mean()) - self.dark) / self.step)
 
-	def test_kept_frames(self) -> None:
+	def read_levels(self) -> None:
 		whole = cv2.VideoCapture(self.source)
 		levels = [ float(whole.read()[1].mean()) for _ in range(self.FRAMES) ]
 		whole.release()
 		self.dark, self.step = levels[0], (levels[-1] - levels[0]) / (self.FRAMES - 1)
+
+	def length(self, path : str, stream : str) -> float:
+		return float(subprocess.run([ shutil.which('ffprobe'), '-v', 'error', '-select_streams', stream, '-show_entries', 'stream=duration', '-of', 'csv=p=0', path ], capture_output = True, text = True).stdout)
+
+	def test_cut_out_and_joined(self) -> None:
+		self.read_levels()
+		options = { 'format': 'mp4', 'quality': 'high', 'size': None, 'fps': None, 'sound': True, 'copy': False }
+		parts = [ (3, 10), (20, 21), (40, 60) ]
+		kept = [ frame for start, end in parts for frame in range(start, end) ]
+		cut = { 'kind': 'video', 'options': options, 'clips': [ self.clip(*parts) ] }
+		path = self.run_job(cut, 'parts.mp4')
+		self.assertEqual(self.frame_numbers(path), kept)
+		self.assertAlmostEqual(self.length(path, 'a:0'), self.length(path, 'v:0'), delta = 0.03)
+		# a clip of its own without sound after it, straight cut
+		joined = dict(cut, clips = [ self.clip(*parts), self.clip((30, 40), audio = False) ], join = { 'style': 'cut', 'seconds': 0.5, 'fit': 'bars' })
+		path = self.run_job(joined, 'joined.mp4')
+		self.assertEqual(self.frame_numbers(path), kept + list(range(30, 40)))
+		self.assertAlmostEqual(self.length(path, 'a:0'), 38 * 1001 / 30000, delta = 0.03)
+		# a fade makes the whole that much shorter, and stays under half of the shortest clip
+		for style in [ 'fade', 'black' ]:
+			faded = dict(joined, join = { 'style': style, 'seconds': 0.5, 'fit': 'bars' })
+			self.assertAlmostEqual(video_export.fade_seconds(faded), 5 * 1001 / 30000, 4)
+			path = self.run_job(faded, style + '.mp4')
+			numbers = self.frame_numbers(path)
+			self.assertEqual(len(numbers), 33)
+			self.assertEqual(numbers[:23], kept[:23])
+			self.assertEqual(numbers[-4:], [ 36, 37, 38, 39 ])
+		pictures = dict(cut, kind = 'images', options = { 'format': 'png', 'every': 'all', 'size': None })
+		self.assertEqual(len(os.listdir(self.run_job(pictures, 'part frames'))), video_export.image_count(pictures, 'all'))
+
+	def test_turned_and_cropped(self) -> None:
+		# a colored corner shows where the picture went
+		source = numpy.zeros((48, 64, 3), numpy.uint8)
+		source[:16, :16] = (255, 255, 255)
+		self.source = os.path.join(self.folder, 'corner.mp4')
+		subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', '64x48', '-r', '10', '-i', '-', '-qp', '0', '-pix_fmt', 'yuv420p', self.source ], input = source.tobytes() * 5, check = True)
+		for steps, corner in [ ([ 'right' ], 'tr'), ([ 'left' ], 'bl'), ([ 'right', 'right' ], 'br'), ([ 'side' ], 'tr'), ([ 'down' ], 'bl'), ([ 'side', 'right' ], 'br'), ([ 'right', 'side' ], 'tl') ]:
+			with self.subTest(steps = steps):
+				edit = PictureEdit()
+				edit.set_shape('free', 64, 48)
+				edit.box = (0.0, 0.0, 0.5, 0.5)
+				for step in steps:
+					if step in [ 'side', 'down' ]:
+						edit.flip(step == 'side')
+					else:
+						edit.turn(step == 'right', 64, 48)
+				# the box went along with the picture, so the corner is still in the cropped part
+				job = { 'kind': 'images', 'options': { 'format': 'png', 'every': 'current', 'size': None }, 'current': (0, 2), 'clips': [ self.clip((0, 5), frames = 5, fps = 10.0, **edit.job(64, 48)) ] }
+				picture = cv2.imread(self.run_job(job, '-'.join(steps) + '.png'))
+				self.assertEqual((picture.shape[1], picture.shape[0]), edit.size(64, 48))
+				height, width = picture.shape[:2]
+				row, column = 4 if 't' in corner else height - 5, 4 if 'l' in corner else width - 5
+				self.assertGreater(picture[row, column].mean(), 200)
+				self.assertLess(picture.mean(), 150)
+
+	def test_kept_frames(self) -> None:
+		self.read_levels()
 		for start, end in [ (0, 60), (0, 10), (7, 23), (31, 32), (50, 60) ]:
 			with self.subTest(start = start, end = end):
 				job = self.job('video', start, end, format = 'mp4', quality = 'high', size = None, fps = None, sound = True, copy = False)
@@ -585,7 +646,7 @@ class VideoExportTest(unittest.TestCase):
 				self.assertEqual(names[0], '100% clip_00001.png')
 				self.assertEqual([ self.number(cv2.imread(os.path.join(folder, name))) for name in names ], expected)
 				self.assertEqual(video_export.image_count(job, every), len(expected))
-		job = dict(self.job('images', 7, 23, format = 'png', every = 'current', size = None), current = 59)
+		job = dict(self.job('images', 7, 23, format = 'png', every = 'current', size = None), current = (0, 59))
 		self.assertEqual(self.number(cv2.imread(self.run_job(job, 'one.png'))), 59)
 
 	def test_nothing_is_written_over(self) -> None:
@@ -597,6 +658,66 @@ class VideoExportTest(unittest.TestCase):
 		self.assertEqual(video_export.scaled_size(1920, 1080, 720), (1280, 720))
 		self.assertEqual(video_export.scaled_size(1080, 1920, 720), (720, 1280))
 		self.assertEqual(video_export.scaled_size(641, 359, None), (640, 360))
+
+
+class CutListTest(unittest.TestCase):
+	def test_cut_out_the_middle_and_put_it_back(self) -> None:
+		cuts = CutList(100)
+		self.assertFalse(cuts.can_cut(50))
+		cuts.split(30)
+		cuts.split(60)
+		self.assertEqual(cuts.ranges(), [ (0, 100) ])
+		cuts.cut(45)
+		self.assertEqual(cuts.ranges(), [ (0, 30), (60, 100) ])
+		self.assertTrue(cuts.can_restore(45))
+		cuts.restore(45)
+		self.assertTrue(cuts.is_whole())
+
+	def test_start_and_end(self) -> None:
+		cuts = CutList(100)
+		cuts.set_start(20)
+		cuts.set_end(79)
+		self.assertEqual(cuts.ranges(), [ (20, 80) ])
+		cuts.split(50)
+		# inside the second part, what is before it goes
+		cuts.set_start(55)
+		self.assertEqual(cuts.ranges(), [ (20, 50), (55, 80) ])
+		# in the cut out part, the next one starts sooner
+		cuts.set_start(52)
+		self.assertEqual(cuts.ranges(), [ (20, 50), (52, 80) ])
+		cuts.set_end(51)
+		self.assertEqual(cuts.ranges(), [ (20, 80) ])
+		cuts.set_start(90)
+		self.assertEqual(cuts.ranges(), [ (20, 80), (90, 100) ])
+
+	def test_cutting_an_end_trims_it(self) -> None:
+		cuts = CutList(100)
+		cuts.split(40)
+		cuts.cut(10)
+		self.assertEqual((cuts.marks, cuts.kept), ([ 40, 100 ], [ True ]))
+		cuts.restore(10)
+		self.assertTrue(cuts.is_whole())
+
+	def test_a_kept_part_keeps_a_frame(self) -> None:
+		cuts = CutList(100)
+		cuts.split(40)
+		cuts.move_mark(1, 500)
+		self.assertEqual(cuts.marks, [ 0, 99, 100 ])
+
+
+class PictureEditTest(unittest.TestCase):
+	def test_shapes(self) -> None:
+		edit = PictureEdit()
+		edit.set_shape('9:16', 1920, 1080)
+		self.assertEqual(edit.size(1920, 1080), (608, 1080))
+		edit.turn(True, 1920, 1080)
+		self.assertEqual(edit.size(1920, 1080), (1080, 1920))
+		edit.set_shape('1:1', 1920, 1080)
+		edit.resize_box('br', 0.4, 0.4, 1920, 1080)
+		width, height = edit.size(1920, 1080)
+		self.assertAlmostEqual(width, height, delta = 2)
+		edit.set_shape('', 1920, 1080)
+		self.assertIsNone(edit.crop_pixels(1920, 1080))
 
 
 class RetiredFilesTest(unittest.TestCase):
