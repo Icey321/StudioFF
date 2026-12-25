@@ -25,6 +25,7 @@ FaceFusion itself is not included: install FaceFusion v4 separately, then point 
 - **Studio**: swap faces in one image, video or GIF. Turn processors on, drag them into order, preview one frame (about 2 s once the models are loaded), then **Start**.
 - **Batch**: every source face × every target in a folder, with a live preview and **Pause** / **Resume**. One failed target doesn't stop the rest.
 - **Webcam**: live face swap on your camera, also as a virtual camera for Zoom, Discord, Teams or OBS. Runs alongside Studio and Batch. Speed depends on the graphics card.
+- **Video Editor**: trim a video, convert it (MP4, MOV, MKV, WebM, AVI), or save it as a GIF, animated WebP, pictures or just the sound. One button sends the result to Studio.
 - **Face mapping**: give each person in the target their own face, or swap two people with each other.
 - **Group photos as sources**: one thumbnail per face, so you pick the one you want.
 - **More file types**: GIF, animated WebP, AVIF, HEIC, JFIF, FLV and MPG, converted for FaceFusion and back.
@@ -32,7 +33,7 @@ FaceFusion itself is not included: install FaceFusion v4 separately, then point 
 - **Favorites and search**: star options to pin them at the top, or search all of them.
 - **Benchmark**: tests your hardware and exports the results as an image.
 - **System monitor**: graphics card, processor and memory use in the title bar (NVIDIA, AMD and Intel).
-- **Pages you don't use stay out**: turn off Batch or Webcam in Settings and StudioFF opens faster.
+- **Pages you don't use stay out**: turn off Batch, Webcam or Video Editor in Settings and StudioFF opens faster.
 
 ## Install
 
@@ -119,7 +120,8 @@ If `install.ps1` installed uv, remove it with `winget uninstall astral-sh.uv`.
 | `ffstudio/monitor.py` | Talks to `system_monitor.py` and shows its numbers in the title bar |
 | `ffstudio/stream_client.py` | Runs `facefusion.py api` and streams webcam frames through its `/stream` WebSocket |
 | `ffstudio/virtual_camera.py` | Sends the swapped webcam picture to a virtual camera through the optional `pyvirtualcam` |
-| `ffstudio/pages/*` | Studio, Batch, Webcam, Models, Benchmark, Console, FaceFusion and Settings |
+| `ffstudio/video_export.py` | The Video Editor's ffmpeg commands and the process that runs them |
+| `ffstudio/pages/*` | Studio, Batch, Webcam, Video Editor, Models, Benchmark, Console, FaceFusion and Settings |
 
 App data (settings, cached schema, preview frames) lives in `%APPDATA%\StudioFF` on Windows, `~/.config/StudioFF` on Linux
 and `~/Library/Application Support/StudioFF` on macOS (versions before v0.40 used `%APPDATA%\FaceFusionStudio`,

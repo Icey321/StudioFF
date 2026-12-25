@@ -85,6 +85,7 @@ class MainWindow(FluentWindow):
 		# pages switched off in Settings are neither imported nor built
 		show_batch = session.config.get('show_batch_page') is not False
 		show_webcam = session.config.get('show_webcam_page') is not False
+		show_editor = session.config.get('show_editor_page') is not False
 		splash.step()
 		if show_batch:
 			from ffstudio.pages.batch import BatchPage
@@ -101,18 +102,25 @@ class MainWindow(FluentWindow):
 		splash.step()
 		if show_webcam:
 			from ffstudio.pages.webcam import WebcamPage
+		if show_editor:
+			from ffstudio.pages.editor import EditorPage
 		from ffstudio.widgets import FaceFusionIcon
 
 		splash.step('Building the Studio page…')
 		self.studio_page = StudioPage(session, self)
 		self.batch_page = None
 		self.webcam_page = None
+		self.editor_page = None
 		splash.step('Building the Batch page…' if show_batch else None)
 		if show_batch:
 			self.batch_page = BatchPage(session, self)
 		splash.step('Building the Webcam page…' if show_webcam else None)
 		if show_webcam:
 			self.webcam_page = WebcamPage(session, self)
+		splash.step('Building the Video Editor page…' if show_editor else None)
+		if show_editor:
+			self.editor_page = EditorPage(session, self)
+			self.editor_page.send_to_studio.connect(self.open_in_studio)
 		splash.step('Building the Models page…')
 		self.models_page = ModelsPage(session, self)
 		splash.step('Building the Benchmark page…')
@@ -128,6 +136,8 @@ class MainWindow(FluentWindow):
 			self.addSubInterface(self.batch_page, FluentIcon.LIBRARY, 'Batch')
 		if self.webcam_page:
 			self.addSubInterface(self.webcam_page, FluentIcon.CAMERA, 'Webcam')
+		if self.editor_page:
+			self.addSubInterface(self.editor_page, FluentIcon.MOVIE, 'Video Editor')
 		self.addSubInterface(self.models_page, FluentIcon.CLOUD_DOWNLOAD, 'Models')
 		self.addSubInterface(self.benchmark_page, FluentIcon.SPEED_HIGH, 'Benchmark')
 		self.addSubInterface(self.console_page, FluentIcon.COMMAND_PROMPT, 'Console')
@@ -138,8 +148,8 @@ class MainWindow(FluentWindow):
 
 		# just wide enough for the longest page name
 		self.navigationInterface.setExpandWidth(150)
-		# files dragged from Explorer over Studio or Batch in the side bar open that page, to drop them there
-		self.drag_opener = DragOpener(self, [ page for page in (self.studio_page, self.batch_page) if page ])
+		# files dragged from Explorer over Studio, Batch or Video Editor in the side bar open that page, to drop them there
+		self.drag_opener = DragOpener(self, [ page for page in (self.studio_page, self.batch_page, self.editor_page) if page ])
 		self.setWindowTitle(APP_NAME)
 		# the version sits right after the name in the title bar, a little dimmer
 		# only the X in the title bar minimizes or goes to the tray, the taskbar's Close window and Alt+F4 really quit
@@ -259,6 +269,10 @@ class MainWindow(FluentWindow):
 		if not page.studio_install_button.isHidden() and page.studio_install_button.isEnabled():
 			page.install_studio_update()
 
+	def open_in_studio(self, path : str) -> None:
+		self.switchTo(self.studio_page)
+		self.studio_page.set_target(path)
+
 	def restore_window_state(self) -> None:
 		"""puts the window back the way it was closed, maximized or at its normal size and position"""
 		state = self.session.config.get('window_state') or {}
@@ -331,8 +345,11 @@ class MainWindow(FluentWindow):
 		# a run with its memory freed has no process left, but closing still loses the output it was making
 		batch = self.batch_page
 		freed = self.studio_page.freed or bool(batch) and batch.running and batch.paused and batch.current < 0
-		if not (self.session.runner.is_running() or freed) or self.update_closing:
+		saving = bool(self.editor_page) and self.editor_page.exporter.is_running()
+		if not (self.session.runner.is_running() or freed or saving) or self.update_closing:
 			return None
+		if not (self.session.runner.is_running() or freed):
+			return 'The Video Editor is still saving', 'Stop and quit? The unfinished file is removed.'
 		paused = self.studio_page.paused or bool(batch) and batch.running and batch.paused
 		if freed:
 			return 'A run is paused with its memory freed', 'Quit anyway? The output being made is lost and the run cannot be resumed.'
@@ -366,6 +383,8 @@ class MainWindow(FluentWindow):
 		self.studio_page.face_probe.stop()
 		if self.webcam_page:
 			self.webcam_page.shutdown()
+		if self.editor_page:
+			self.editor_page.shutdown()
 		self.system_monitor.stop()
 		self.session.preview_worker.stop()
 		self.session.clear_preview_files()

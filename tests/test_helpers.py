@@ -25,6 +25,7 @@ from ffstudio.schema import Schema, build_option_args, effective_option_values
 from ffstudio.session import OptionStore, load_values
 from ffstudio.stream_client import FrameGate, allowed_api_keys, api_state_values, upload_ready_path
 from ffstudio.webcam_options import webcam_locks
+from ffstudio import video_export
 from ffstudio.updater import APP_ROOT, RETIRED_FILES, download_release
 
 # facefusion's progress line and log line, as clis/cli_progress.py and clis/cli_formatter.py write them
@@ -520,6 +521,82 @@ class AppConfigTest(unittest.TestCase):
 			self.assertEqual(app_config.get('options'), { 'reference_match_distance': 0.45 })
 			self.assertEqual(app_config.get('favorites'), [ 'reference_match_distance' ])
 			self.assertEqual(app_config.get('presets'), { 'Mine': { 'reference_match_distance': 0.2 } })
+
+
+class VideoExportTest(unittest.TestCase):
+	"""a video whose frames are each as bright as their number says, so a cut shows which frames it kept"""
+	FRAMES = 60
+
+	def setUp(self) -> None:
+		self.ffmpeg = shutil.which('ffmpeg')
+		if not self.ffmpeg:
+			self.skipTest('needs ffmpeg')
+		self.folder = tempfile.mkdtemp()
+		self.addCleanup(shutil.rmtree, self.folder, True)
+		self.source = os.path.join(self.folder, '100% clip.mp4')
+		frames = b''.join(bytes([ 20 + index * 3 ]) * (64 * 48) for index in range(self.FRAMES))
+		subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', '64x48', '-r', '30000/1001', '-i', '-', '-f', 'lavfi', '-i', 'sine=duration=2', '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'aac', self.source ], input = frames, check = True)
+
+	def job(self, kind : str, start : int, end : int, **options) -> dict:
+		return { 'path': self.source, 'kind': kind, 'options': options, 'start': start, 'end': end, 'frames': self.FRAMES, 'fps': 30000 / 1001, 'width': 64, 'height': 48, 'hdr': False }
+
+	def run_job(self, job : dict, name : str) -> str:
+		target = os.path.join(self.folder, name)
+		if not video_export.output_extension(job):
+			os.makedirs(target)
+		for args in video_export.build_commands(job, target):
+			result = subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-y' ] + args, capture_output = True, text = True)
+			self.assertEqual(result.returncode, 0, result.stderr)
+		return target
+
+	def frame_numbers(self, path : str) -> list:
+		reader = cv2.VideoCapture(path)
+		numbers = []
+		while True:
+			success, frame = reader.read()
+			if not success:
+				break
+			numbers.append(self.number(frame))
+		reader.release()
+		return numbers
+
+	def number(self, frame) -> int:
+		# limited range video comes out as full range pixels
+		return round((float(frame.mean()) - self.dark) / self.step)
+
+	def test_kept_frames(self) -> None:
+		whole = cv2.VideoCapture(self.source)
+		levels = [ float(whole.read()[1].mean()) for _ in range(self.FRAMES) ]
+		whole.release()
+		self.dark, self.step = levels[0], (levels[-1] - levels[0]) / (self.FRAMES - 1)
+		for start, end in [ (0, 60), (0, 10), (7, 23), (31, 32), (50, 60) ]:
+			with self.subTest(start = start, end = end):
+				job = self.job('video', start, end, format = 'mp4', quality = 'high', size = None, fps = None, sound = True, copy = False)
+				path = self.run_job(job, 'cut_%d_%d.mp4' % (start, end))
+				self.assertEqual(self.frame_numbers(path), list(range(start, end)))
+				reader = cv2.VideoCapture(path)
+				self.assertAlmostEqual(reader.get(cv2.CAP_PROP_FPS), 30000 / 1001, 2)
+				reader.release()
+		for every, expected in [ ('all', list(range(7, 23))), ('5', [ 7, 12, 17, 22 ]), ('1s', [ 7 ]) ]:
+			with self.subTest(every = every):
+				job = self.job('images', 7, 23, format = 'png', every = every, size = None)
+				folder = self.run_job(job, 'frames %s' % every)
+				names = sorted(os.listdir(folder))
+				self.assertEqual(names[0], '100% clip_00001.png')
+				self.assertEqual([ self.number(cv2.imread(os.path.join(folder, name))) for name in names ], expected)
+				self.assertEqual(video_export.image_count(job, every), len(expected))
+		job = dict(self.job('images', 7, 23, format = 'png', every = 'current', size = None), current = 59)
+		self.assertEqual(self.number(cv2.imread(self.run_job(job, 'one.png'))), 59)
+
+	def test_nothing_is_written_over(self) -> None:
+		job = self.job('video', 0, 60, format = 'mp4', copy = False)
+		self.assertEqual(os.path.basename(video_export.output_path(job, self.folder, '')), '100% clip (2).mp4')
+		self.assertEqual(os.path.basename(video_export.output_path(job, self.folder, 'a:b.mp4')), 'a_b.mp4')
+
+	def test_sizes(self) -> None:
+		self.assertEqual(video_export.scaled_size(1920, 1080, 720), (1280, 720))
+		self.assertEqual(video_export.scaled_size(1080, 1920, 720), (720, 1280))
+		self.assertEqual(video_export.scaled_size(641, 359, None), (640, 360))
 
 
 class RetiredFilesTest(unittest.TestCase):

@@ -24,7 +24,7 @@ from ffstudio.widgets import ChoiceButton, PreviewView, beta_tag
 KEEP_LOADED_CHOICES = [ (5, '5 minutes'), (10, '10 minutes'), (30, '30 minutes'), (60, '1 hour'), (0, 'Until the app closes') ]
 CLOSE_CHOICES = [ ('close', 'Quit the app'), ('minimize', 'Minimize the window'), ('tray', 'Minimize to the system tray') ]
 # the pages that can be switched off: config key, label, what the switch does
-PAGE_CHOICES = [ ('show_batch_page', 'Batch', 'Show the Batch page, to make many outputs in one run'), ('show_webcam_page', 'Webcam', 'Show the Webcam page, for a live face swap of your camera') ]
+PAGE_CHOICES = [ ('show_batch_page', 'Batch', 'Show the Batch page, to make many outputs in one run'), ('show_webcam_page', 'Webcam', 'Show the Webcam page, for a live face swap of your camera'), ('show_editor_page', 'Video Editor', 'Show the Video Editor page, to trim and convert videos') ]
 # the theme buttons: key, text, icon and tooltip
 THEME_CHOICES =[
 	('auto', 'Auto', FluentIcon.CONSTRACT, 'Follow the Windows light or dark setting'),

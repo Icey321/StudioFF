@@ -102,6 +102,7 @@ DEFAULT_CONFIG : Dict[str, Any] =\
 	# pages switched off in Settings are not built at startup, StudioFF opens faster without them
 	'show_batch_page': True,
 	'show_webcam_page': True,
+	'show_editor_page': True,
 	# what the window's X button does: close, minimize or tray
 	'close_action': 'close',
 	# look for a newer studioff release when the app opens, and say so with an Update Now button
@@ -117,7 +118,12 @@ DEFAULT_CONFIG : Dict[str, Any] =\
 	'source_paths': [],
 	'target_path': '',
 	'options': {},
-	'batch': {}
+	'batch': {},
+	# the Video Editor page: its options by tab, and where it saves ('' is the edited folder in the output folder)
+	'editor': {},
+	'editor_output_dir': '',
+	'editor_muted': False,
+	'last_editor_folder': ''
 }
 
 
