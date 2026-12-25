@@ -239,8 +239,6 @@ class MainWindow(FluentWindow):
 		if FACEFUSION_MANAGEMENT and self.session.config.get('check_facefusion_updates_at_startup') is not False:
 			self.setup_page.check_for_updates(quiet = True)
 		self.session.refresh_schema()
-		# the restored target's check waits for the window, every page should see it run
-		self.studio_page.auto_check_content()
 
 	def on_schema_loading(self, loading : bool) -> None:
 		if loading:

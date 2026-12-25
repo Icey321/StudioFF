@@ -23,23 +23,26 @@ SCORES_NOTE = 'FaceFusion refuses a picture when (2) of its (3) detectors go pas
 FRAME_SCORES_NOTE = 'Each bar is one detector, the tick is its limit; a frame is flagged when (2) of the (3) go past it.'
 
 
-def describe_result(result : Dict[str, Any], after_run : bool) -> Tuple[str, str]:
+def describe_result(result : Dict[str, Any]) -> Tuple[str, str]:
 	"""title and message for one content_check.py result"""
 	name = os.path.basename(result.get('path') or '')
-	refuses = 'refused to process it' if after_run else 'will refuse to process it'
+	refuses = 'refused to process it'
 	if result.get('error'):
 		return 'NSFW check could not read the target', '%s: %s.' % (name, result.get('error'))
 	flagged = len(result.get('flagged') or [])
 	if result.get('frame_label') is not None:
 		# a preview of one video frame
 		if result.get('blocked'):
-			return BLOCKED_TITLE, "FaceFusion's NSFW filter flagged frame #%d of %s as explicit, so FaceFusion refused to preview it. A full run is only refused when more than 10%% of the checked frames are flagged, NSFW Check tests the whole video." % (result.get('frame_label'), name)
+			return BLOCKED_TITLE, "FaceFusion's NSFW filter flagged frame #%d of %s as explicit, so FaceFusion refused to preview it. A full run is only refused when more than 10%% of the checked frames are flagged." % (result.get('frame_label'), name)
 		return 'No NSFW content detected', "FaceFusion's NSFW filter found nothing in frame #%d of %s." % (result.get('frame_label'), name)
 	if result.get('kind') == 'image':
 		if result.get('blocked'):
 			return BLOCKED_TITLE, "FaceFusion's NSFW filter flagged the image %s as explicit, so FaceFusion %s. Choose a different target image." % (name, refuses)
 		return 'No NSFW content detected', "FaceFusion's NSFW filter found nothing in %s. FaceFusion will process it." % name
 	checked = result.get('checked') or 0
+	if not checked and result.get('blocked'):
+		# refused in a run, facefusion only says the share
+		return BLOCKED_TITLE, "FaceFusion's NSFW filter flagged %.0f%% of the checked frames in %s (the limit is 10%%), so FaceFusion %s." % (min(result.get('rate') or 0, 100), name, refuses)
 	if not checked:
 		return 'Too short for the NSFW check', "FaceFusion's NSFW filter only looks at every 30th frame, and %s has fewer than 30 (in its trimmed part), so FaceFusion will process it without checking." % name
 	if result.get('blocked'):
@@ -166,9 +169,9 @@ class FrameTile(QWidget):
 class NsfwDialog(MessageBoxBase):
 	"""says plainly that the nsfw filter flagged the target and shows what it flagged"""
 
-	def __init__(self, result : Dict[str, Any], after_run : bool, parent : QWidget, on_frame : Optional[Callable[[int], None]] = None) -> None:
+	def __init__(self, result : Dict[str, Any], parent : QWidget, on_frame : Optional[Callable[[int], None]] = None) -> None:
 		super().__init__(parent)
-		title, message = describe_result(result, after_run)
+		title, message = describe_result(result)
 		header = QHBoxLayout()
 		header.setSpacing(10)
 		icon = IconWidget(InfoBarIcon.ERROR if result.get('blocked') else InfoBarIcon.SUCCESS, self.widget)

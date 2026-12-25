@@ -398,9 +398,9 @@ class ConsolePage(QWidget):
 		if described:
 			return described
 		if facefusion_run and self.session.nsfw_block_is_certain():
-			return self.session.nsfw_block_message(False), 'Pick another target. Pre-Check tells you before a run.'
+			return self.session.nsfw_block_message(False), 'Pick another target.'
 		if line:
 			return line, ''
 		if facefusion_run and ' facefusion.py ' in command + ' ':
-			return 'FaceFusion stopped without giving a reason, which usually means its NSFW filter refused the target.', 'Pre-Check tells you before a run. If the target is fine, the lines above are the whole log.'
-		return 'It stopped without giving a reason.', 'The lines above are the whole log. If the target is an image, the NSFW filter may have refused it: try Pre-Check.'
+			return 'FaceFusion stopped without giving a reason, which usually means its NSFW filter refused the target.', 'Pick another target. If the target is fine, the lines above are the whole log.'
+		return 'It stopped without giving a reason.', 'The lines above are the whole log. If the target is an image, the NSFW filter may have refused it.'

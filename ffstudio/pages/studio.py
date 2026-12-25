@@ -1291,18 +1291,12 @@ class StudioPage(SourceSelection, QWidget):
 		self.blocked_target = ''
 		# what the last nsfw check of the whole target said when it flagged it, a preview frame that goes through shows this again
 		self.target_blocked_status = ''
-		# the last nsfw check result for the target, and whether that check followed a refused run
+		# the last nsfw check result for the target, the check only runs after facefusion refused a run or preview
 		self.content_result : Optional[dict] = None
-		self.check_after_run = False
 		self.check_target_is_frame = False
 		self.check_path = ''
-		# Pre-Check looks for faces once the nsfw check lets the target through, and keeps that check's words for its message
-		self.precheck = False
-		self.precheck_words = ''
-		# each target is checked once when it is loaded, a check that has to wait for a running task follows it
-		self.checked_targets : set = set()
-		self.auto_check = False
-		self.auto_check_pending = False
+		# a refused preview shows the red bar, a refused run opens the window with what was flagged
+		self.check_quiet = False
 		self.live_after_check = False
 		# live preview: changes restart a short timer, a change during a running preview queues one more
 		self.live_timer = QTimer(self)
@@ -1569,10 +1563,10 @@ class StudioPage(SourceSelection, QWidget):
 		self.free_button = tool_button(FluentIcon.BROOM, 'Free Memory: end the paused run so its memory is free for other programs. Resume makes the result again from the start, a face mapping run only the step it was on.', card)
 		self.free_button.setEnabled(False)
 		self.free_button.clicked.connect(self.free_memory)
-		self.check_button = PushButton(FluentIcon.CERTIFICATE, 'Pre-Check', card)
-		self.check_button.setToolTip("Run FaceFusion's NSFW filter on the target (only the trimmed part of a video) and look for faces in it, without processing it, to find out before a long run whether it will be refused or left unchanged")
+		self.check_button = PushButton(FluentIcon.CERTIFICATE, 'Check Faces', card)
+		self.check_button.setToolTip("Look for faces in the target (only the trimmed part of a video) without processing it, to find out before a long run whether it will be left unchanged")
 		self.check_button.installEventFilter(ToolTipFilter(self.check_button))
-		self.check_button.clicked.connect(self.pre_check)
+		self.check_button.clicked.connect(lambda: self.check_target_faces())
 		layout.addWidget(self.start_button)
 		layout.addWidget(self.stop_button)
 		layout.addWidget(self.free_button)
@@ -1673,7 +1667,6 @@ class StudioPage(SourceSelection, QWidget):
 		self.target_card.load(path)
 		self.load_mapping()
 		self.refresh_locks()
-		self.auto_check_content()
 		self.schedule_live_preview()
 
 	def show_view(self, view : str) -> None:
@@ -1933,7 +1926,7 @@ class StudioPage(SourceSelection, QWidget):
 		if self.session.runner.is_running():
 			# let the running preview finish and show, then run once more with the latest settings
 			self.live_pending = self.preview_mode and self.session.facefusion_running
-			# a check of a newly loaded target runs first, the preview follows unless the target is refused
+			# the check after a refused run or preview ends first, the preview follows unless it flags the target
 			self.live_after_check = self.live_after_check or self.session.content_check_owner == 'studio'
 			return
 		if self.find_problem() is None:
@@ -1954,8 +1947,6 @@ class StudioPage(SourceSelection, QWidget):
 			self.progress_bar.pause()
 			self.stage_bar.pause()
 			self.refresh_run_buttons()
-			if self.auto_check_pending:
-				QTimer.singleShot(0, self.auto_check_content)
 			return
 		self.end_pause()
 		self.session.runner.stop()
@@ -2390,8 +2381,6 @@ class StudioPage(SourceSelection, QWidget):
 		else:
 			self.target_card.set_preview_progress(None)
 		self.clear_foreign_status()
-		if not busy and self.auto_check_pending:
-			QTimer.singleShot(0, self.auto_check_content)
 
 	def clear_foreign_status(self) -> None:
 		"""the run bar goes back to Ready once a run of another page is over"""
@@ -2565,13 +2554,13 @@ class StudioPage(SourceSelection, QWidget):
 					return
 				self.blocked_target = self.target_path
 				if self.session.nsfw_block_is_certain():
-					show_blocked_bar(self.window(), blocked, 'Show flagged frames', lambda: self.check_content(True))
+					show_blocked_bar(self.window(), blocked, 'Show flagged frames', lambda: self.check_content())
 				else:
 					# an image gives no reason when it is refused, the check confirms it and finds what was flagged
 					self.detail_label.setText('Confirming with the NSFW check…')
 					# after every listener saw this run end, else Console takes the check for the failed run and loses its reason
-					checked = PREVIEW_FRAME if self.preview_mode else ''
-					QTimer.singleShot(0, lambda: self.check_content(True, checked))
+					checked, quiet = (PREVIEW_FRAME, True) if self.preview_mode else ('', False)
+					QTimer.singleShot(0, lambda: self.check_content(checked, quiet))
 			else:
 				status, message = self.session.describe_run_error()
 				self.status_label.setText(status if self.session.run_error() else 'Failed (exit code %d)' % exit_code)
@@ -2874,7 +2863,7 @@ class StudioPage(SourceSelection, QWidget):
 			self.mapping_card.on_find_clicked()
 
 	def on_people_found(self, result : dict) -> None:
-		if isinstance(result.get('tag'), tuple) and result.get('tag')[0] == 'pre-check':
+		if isinstance(result.get('tag'), tuple) and result.get('tag')[0] == 'check faces':
 			self.on_target_faces_checked(result)
 			return
 		if result.get('tag') != self.target_path:
@@ -2975,8 +2964,6 @@ class StudioPage(SourceSelection, QWidget):
 			self.freed = False
 			self.end_clock()
 		self.refresh_run_buttons()
-		if self.auto_check_pending:
-			QTimer.singleShot(0, self.auto_check_content)
 
 	def fail_chain(self, message : str) -> None:
 		preview = self.chain.get('preview')
@@ -3191,18 +3178,6 @@ class StudioPage(SourceSelection, QWidget):
 
 	# nsfw check
 
-	def auto_check_content(self) -> None:
-		"""checks a newly loaded target once, as soon as nothing else is running"""
-		self.auto_check_pending = False
-		if not self.target_path or self.target_path in self.checked_targets or not self.session.is_configured():
-			return
-		# a batch between two of its runs keeps facefusion, the check waits for it to end
-		if self.session.runner.is_running() or self.session.batch_running or self.chain or self.freed:
-			self.auto_check_pending = True
-			return
-		self.checked_targets.add(self.target_path)
-		self.check_content(False, auto = True)
-
 	def on_batch_running_changed(self, running : bool) -> None:
 		# the gaps between a batch's runs belong to it, Studio starts nothing then
 		self.refresh_run_buttons()
@@ -3210,23 +3185,16 @@ class StudioPage(SourceSelection, QWidget):
 		if not running and self.live_pending:
 			self.live_pending = False
 			self.schedule_live_preview()
-		if not running and self.auto_check_pending:
-			QTimer.singleShot(0, self.auto_check_content)
 
-	def pre_check(self) -> None:
-		"""Pre-Check: the nsfw filter first, then a look for faces in the target when it lets it through"""
-		self.check_content(False, precheck = True)
-
-	def check_content(self, after_run : bool, target : str = '', auto : bool = False, precheck : bool = False) -> None:
-		"""runs facefusion's nsfw filter on the target, or on the given file (a preview frame), without processing it"""
+	def check_content(self, target : str = '', quiet : bool = False) -> None:
+		"""finds what facefusion's nsfw filter flagged in a refused target, or in the given file (a preview frame).
+		quiet shows the red bar in place of the window"""
 		target = target or self.target_path
-		self.precheck = precheck
 		if not target:
 			self.session.notify.emit('warning', 'No target', 'Choose a target image or video first.')
 			return
-		self.auto_check = auto
+		self.check_quiet = quiet
 		self.check_path = self.target_path
-		self.check_after_run = after_run
 		self.check_target_is_frame = target != self.target_path
 		trim_start = trim_end = None
 		if media_kind(target) == 'video':
@@ -3239,9 +3207,8 @@ class StudioPage(SourceSelection, QWidget):
 			return
 		result = results[0] if results else None
 		live_after_check, self.live_after_check = self.live_after_check, False
-		precheck, self.precheck = self.precheck, False
 		if self.check_path != self.target_path:
-			# the target changed while it was checked, the new target gets its own check
+			# the target changed while it was checked
 			self.status_label.setText('Ready')
 			self.detail_label.setText('')
 			if live_after_check:
@@ -3264,18 +3231,18 @@ class StudioPage(SourceSelection, QWidget):
 			if media_kind(self.target_path) == 'video':
 				result['frame_label'] = self.pending_info.get('frame_index')
 		self.content_result = result
-		title, message = describe_result(result, self.check_after_run)
+		title, message = describe_result(result)
 		if not self.check_target_is_frame:
 			self.target_blocked_status = '⛔ ' + title if result.get('blocked') else ''
 		if result.get('blocked'):
 			self.progress_bar.error()
-			self.status_label.setText(BLOCKED_STATUS if self.check_after_run else '⛔ ' + title)
+			self.status_label.setText(BLOCKED_STATUS)
 			self.detail_label.setText('')
-			self.target_card.set_blocked(BLOCKED_STATUS if self.check_after_run else '⛔ ' + title)
+			self.target_card.set_blocked(BLOCKED_STATUS)
 			# a live preview of this target would only be refused, its warning would repeat this one
 			self.blocked_target = self.target_path
-			if self.auto_check:
-				# loading a target should not open a dialog, the bar leads to it
+			if self.check_quiet:
+				# loading a target makes a preview, which should not open a dialog, the bar leads to it
 				show_blocked_bar(self.window(), message, 'Show flagged frames', self.show_content_result)
 			else:
 				self.show_content_result()
@@ -3283,25 +3250,20 @@ class StudioPage(SourceSelection, QWidget):
 		self.target_card.set_blocked('')
 		if live_after_check:
 			self.schedule_live_preview()
-		if self.check_after_run:
-			# the run failed for some other reason
-			self.status_label.setText('Failed: FaceFusion stopped without a reason')
-			self.detail_label.setText('The NSFW check found nothing')
-			self.session.notify.emit('error', 'FaceFusion failed', "It stopped without giving a reason, and its NSFW filter found nothing in the target. See Console for the full log.")
-		elif precheck and self.session.is_configured() and self.session.schema:
-			self.precheck_words = message
-			self.check_target_faces()
-		else:
-			self.progress_bar.setValue(1000)
-			self.status_label.setText('✓ ' + title)
-			self.detail_label.setText('')
-			# the automatic check on loading only speaks up when something was flagged
-			if not self.auto_check or result.get('flagged'):
-				self.session.notify.emit('success' if not result.get('flagged') else 'info', title, message)
+		# the run failed for some other reason
+		self.status_label.setText('Failed: FaceFusion stopped without a reason')
+		self.detail_label.setText('The NSFW check found nothing')
+		self.session.notify.emit('error', 'FaceFusion failed', "It stopped without giving a reason, and its NSFW filter found nothing in the target. See Console for the full log.")
+
+	# face check
 
 	def check_target_faces(self) -> None:
-		"""Pre-Check's second half: looks for faces in the target (the trimmed part of a video) with the face settings"""
+		"""Check Faces: looks for faces in the target (the trimmed part of a video) with the face settings"""
 		if not self.target_path:
+			self.session.notify.emit('warning', 'No target', 'Choose a target image or video first.')
+			return
+		if not self.session.is_configured() or not self.session.schema:
+			self.session.notify.emit('warning', 'FaceFusion not ready', 'Its options are not loaded yet. Try again in a moment, or see the FaceFusion page.')
 			return
 		if not self.session.facefusion_video_ready(self.target_path):
 			self.session.prepare_facefusion_video(self.target_path, self.check_target_faces)
@@ -3313,12 +3275,13 @@ class StudioPage(SourceSelection, QWidget):
 		path = self.session.facefusion_video(self.target_path)
 		if not path:
 			self.status_label.setText('Face check failed')
-			self.session.notify.emit('error', 'Pre-Check', 'Could not turn %s into a video. Check that ffmpeg is installed.' % os.path.basename(self.target_path))
+			self.session.notify.emit('error', 'Check Faces', 'Could not turn %s into a video. Check that ffmpeg is installed.' % os.path.basename(self.target_path))
 			return
+		self.progress_bar.resume()
 		self.progress_bar.setValue(500)
 		self.status_label.setText('Looking for faces in the target…')
 		self.detail_label.setText('')
-		self.face_probe.find_people(path, start, end, self.session.option_args(groups = FACE_GROUPS), '', tag = ('pre-check', self.target_path), samples = FACE_CHECK_SAMPLES)
+		self.face_probe.find_people(path, start, end, self.session.option_args(groups = FACE_GROUPS), '', tag = ('check faces', self.target_path), samples = FACE_CHECK_SAMPLES)
 
 	def on_target_faces_checked(self, result : dict) -> None:
 		if result.get('tag')[1] != self.target_path:
@@ -3327,28 +3290,28 @@ class StudioPage(SourceSelection, QWidget):
 		if result.get('error'):
 			self.progress_bar.error()
 			self.status_label.setText('Face check failed')
-			self.session.notify.emit('error', 'Pre-Check', result.get('error'))
+			self.session.notify.emit('error', 'Check Faces', result.get('error'))
 			return
 		people = len(result.get('people') or [])
 		if not people:
 			self.progress_bar.error()
 			self.status_label.setText('⚠ No face detected in the target')
-			self.session.notify.emit('warning', 'No face detected', "No NSFW content, but FaceFusion found no face in the target with these face settings, so a run would leave it unchanged. Try a lower Face detector Score or another Model.")
+			self.session.notify.emit('warning', 'No face detected', "FaceFusion found no face in the target with these face settings, so a run would leave it unchanged. Try a lower Face detector Score or another Model.")
 			return
 		found = '(%d) %s found' % (people, 'person' if people == 1 else 'people')
-		self.status_label.setText('✓ Pre-Check passed: no NSFW content, %s' % found)
-		self.session.notify.emit('success', 'Pre-Check passed', '%s Faces: %s.' % (self.precheck_words, found))
+		self.status_label.setText('✓ ' + found)
+		self.session.notify.emit('success', 'Face check passed', '%s in the target.' % found)
 
 	def show_content_result(self) -> None:
 		if self.content_result:
-			NsfwDialog(self.content_result, self.check_after_run, self.window(), self.jump_to_frame).exec()
+			NsfwDialog(self.content_result, self.window(), self.jump_to_frame).exec()
 
 	def show_blocked_scores(self) -> None:
 		"""the red refused line was clicked: the check's result when there is one, else the check runs and opens it"""
 		if self.content_result and self.content_result.get('blocked'):
 			self.show_content_result()
 		else:
-			self.check_content(True, PREVIEW_FRAME if self.preview_mode else '')
+			self.check_content(PREVIEW_FRAME if self.preview_mode else '')
 
 	def jump_to_frame(self, frame_index : int) -> None:
 		self.show_view('target')

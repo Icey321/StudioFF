@@ -2,8 +2,8 @@
 Runs inside the FaceFusion Python environment (NOT the UI environment).
 
 Runs FaceFusion's own NSFW content check on targets without processing them,
-so the UI can tell beforehand whether a run will be refused, and show which
-image or frames the check flagged. It only reads the targets, the check itself
+so the UI can say why FaceFusion refused a run, and show which image or frames
+the check flagged. It only reads the targets, the check itself
 is FaceFusion's and stays unchanged.
 
 A video is checked the way FaceFusion does it, through its own video reader:

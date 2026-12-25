@@ -601,8 +601,10 @@ class BatchPage(SourceSelection, QWidget):
 		self.batch_running = False
 		# one entry per output: sources, target, output path, status
 		self.items : List[Dict[str, Any]] = []
-		# nsfw check results by target, from NSFW Check or from confirming refused images after a batch
+		# nsfw check results by target, from the ones facefusion refused in a batch
 		self.check_results : Dict[str, Dict[str, Any]] = {}
+		# what the status said before the flagged frames of a refused video were looked up
+		self.frames_status = ''
 		# the target folder's files being copied into a form facefusion reads (see folder_targets), and those that could not be
 		self.converting_files = False
 		self.conversion_failed : set = set()
@@ -611,9 +613,7 @@ class BatchPage(SourceSelection, QWidget):
 		self.run_task = ''
 		self.started_count = 0
 		self.confirming = False
-		# Run Batch checks the targets the nsfw check has not seen yet before the first output
-		self.prechecking = False
-		# then it looks for faces in the targets, whether one has any by target and face settings (see face_key)
+		# Run Batch looks for faces in the targets, whether one has any by target and face settings (see face_key)
 		self.face_checking = False
 		self.face_queue : List[str] = []
 		# bumped by every face check, the answer of a scan left over from a stopped check is let go
@@ -621,9 +621,9 @@ class BatchPage(SourceSelection, QWidget):
 		self.face_total = 0
 		self.face_word = ''
 		self.face_results : Dict[Tuple, bool] = {}
-		# the face check of Pre-Check ends with its message, the one before a batch starts the batch
+		# the face check of Check Faces ends with its message, the one before a batch starts the batch
 		self.face_then_run = True
-		self.precheck_targets : List[str] = []
+		self.face_targets : List[str] = []
 		# the targets the last face check found no face in, by their face_key, the rows show they will be skipped
 		self.faceless : Dict[str, Tuple] = {}
 		# the outputs the user marked with Skip, by their run_key, no batch makes them until they are unmarked
@@ -995,8 +995,8 @@ class BatchPage(SourceSelection, QWidget):
 		self.free_button = tool_button(FluentIcon.BROOM, 'Free Memory: end the paused output so its memory is free for other programs. Resume makes that output again from the start, the finished outputs stay as they are.', run_card)
 		self.free_button.setEnabled(False)
 		self.free_button.clicked.connect(self.free_memory)
-		self.check_button = PushButton(FluentIcon.CERTIFICATE, 'Pre-Check', run_card)
-		self.check_button.setToolTip("Run FaceFusion's NSFW filter on every target in the list and look for faces in them, without processing them, on a type tab only the targets of that type. Run Batch skips the targets it flags and the ones with no face.")
+		self.check_button = PushButton(FluentIcon.CERTIFICATE, 'Check Faces', run_card)
+		self.check_button.setToolTip('Look for faces in every target in the list without processing them, on a type tab only the targets of that type. Run Batch skips the ones with no face.')
 		self.check_button.installEventFilter(ToolTipFilter(self.check_button))
 		self.check_button.clicked.connect(self.check_targets)
 		run_layout.addWidget(self.start_button)
@@ -1039,6 +1039,7 @@ class BatchPage(SourceSelection, QWidget):
 		session.runner.finished.connect(self.on_finished)
 		session.content_checked.connect(self.on_content_checked)
 		session.content_checked.connect(self.on_blocked_checked)
+		session.content_checked.connect(self.on_frames_checked)
 		self.store.value_changed.connect(self.on_value_changed)
 		self.store.schema_changed.connect(self.refresh_timer.start)
 		self.store.schema_changed.connect(self.preview_settings_changed)
@@ -1293,10 +1294,10 @@ class BatchPage(SourceSelection, QWidget):
 
 	def refresh_start_button(self) -> None:
 		busy = self.session.runner.is_running()
-		# the nsfw checks before and after a batch cannot pause, Free Memory needs a frozen output
+		# the face check before a batch and the nsfw check after it cannot pause, Free Memory needs a frozen output
 		self.free_button.setEnabled(self.running and self.paused and self.current >= 0 and busy)
 		if self.running:
-			self.start_button.setEnabled(not self.prechecking and not self.confirming and not self.face_checking)
+			self.start_button.setEnabled(not self.confirming and not self.face_checking)
 			self.start_button.setIcon(FluentIcon.PLAY if self.paused else FluentIcon.PAUSE)
 			self.start_button.setText('Resume' if self.paused else 'Pause')
 			self.start_button.setToolTip('Go on with the batch where it was paused' if self.paused else 'Pause the batch right where it is, the output being made goes on from the same frame on Resume')
@@ -1470,7 +1471,7 @@ class BatchPage(SourceSelection, QWidget):
 
 	def can_run_alone(self, item : Dict[str, Any]) -> bool:
 		"""whether the play button of a row has something to do, an output the running batch makes anyway has none"""
-		if self.prechecking or self.face_checking:
+		if self.face_checking:
 			return False
 		return not (self.running and not item.get('status') and (not self.run_only or self.run_key(item) in self.run_only))
 
@@ -2560,15 +2561,18 @@ class BatchPage(SourceSelection, QWidget):
 		return 'Processing %d%%%s  ·  ' % (int(item.get('progress') * 100), '  ·  ' + speed if speed else '')
 
 	def flagged_words(self, target : str) -> str:
-		"""how much of a target the nsfw check flagged, empty when it gave no count"""
+		"""how much of a target facefusion flagged, empty when it gave no count"""
 		result = self.check_results.get(target)
 		if not result:
 			return ''
 		# an image is blocked when two of facefusion's three detectors flag it
 		if result.get('kind') == 'image':
 			return 'NSFW %.0f%%  ·  %d of 3 detectors' % (result.get('rate'), result.get('votes')) if 'votes' in result else ''
-		if result.get('kind') != 'video' or not result.get('checked'):
+		if result.get('kind') != 'video':
 			return ''
+		if not result.get('checked'):
+			# refused in a batch, facefusion only says the share
+			return 'NSFW %.0f%%, limit 10%%' % min(result.get('rate') or 0, 100) if result.get('blocked') else ''
 		# the percent first, a narrow list cuts off the end of the line
 		return 'NSFW %.0f%%  ·  %d of %d checked frames, limit 10%%' % (min(result.get('rate') or 0, 100), len(result.get('flagged') or []), result.get('checked'))
 
@@ -2790,11 +2794,32 @@ class BatchPage(SourceSelection, QWidget):
 		if not result:
 			return
 		target = item.get('target')
+		if result.get('kind') == 'video' and not result.get('checked') and not self.running and not self.session.runner.is_running():
+			# a video refused in a batch has no pictures of what was flagged yet, the check finds them the first time
+			status = self.status_label.text()
+			if self.session.run_content_check('batch-frames', [ target ]):
+				self.frames_status = status
+				self.status_label.setText('Finding the flagged frames…')
+			return
+		self.show_flagged(target, result)
+
+	def on_frames_checked(self, owner : str, results : list, exit_code : int) -> None:
+		if owner != 'batch-frames':
+			return
+		self.status_label.setText(self.frames_status)
+		if exit_code == 0 and results and not results[0].get('error'):
+			self.check_results[results[0].get('path')] = results[0]
+			self.refresh_list()
+			self.show_flagged(results[0].get('path'), results[0])
+		elif exit_code != -1:
+			self.status_label.setText('NSFW check failed. See Console.')
+
+	def show_flagged(self, target : str, result : Dict[str, Any]) -> None:
 		jump = (lambda frame_index: self.show_preview_frame(target, frame_index)) if media_kind(target) == 'video' else None
 		# the preview moves to the first flagged frame behind the dialog, so closing it shows what was flagged
 		if jump and result.get('flagged'):
 			jump(result.get('flagged')[0])
-		NsfwDialog(result, item.get('status') == 'blocked', self.window(), jump).exec()
+		NsfwDialog(result, self.window(), jump).exec()
 
 	def show_blocked_scores(self) -> None:
 		"""the red refused-preview line was clicked: the nsfw check of that frame, run the first time"""
@@ -2802,7 +2827,7 @@ class BatchPage(SourceSelection, QWidget):
 		if not blocked:
 			return
 		if blocked.get('result'):
-			NsfwDialog(blocked.get('result'), True, self.window()).exec()
+			NsfwDialog(blocked.get('result'), self.window()).exec()
 		else:
 			status = self.status_label.text()
 			if self.session.run_content_check('batch-scores', [ BLOCKED_FRAME ]):
@@ -2824,7 +2849,7 @@ class BatchPage(SourceSelection, QWidget):
 		if blocked.get('frame_index') is not None:
 			result['frame_label'] = blocked.get('frame_index')
 		blocked['result'] = result
-		NsfwDialog(result, True, self.window()).exec()
+		NsfwDialog(result, self.window()).exec()
 
 	def show_preview_frame(self, target : str, index : int) -> None:
 		"""moves the timeline of the shown target to a frame, its preview follows like a picked one"""
@@ -2886,23 +2911,6 @@ class BatchPage(SourceSelection, QWidget):
 			return
 		self.selected_only = selected
 		self.start_clock()
-		# the nsfw check runs first, so the flagged rows show while the rest are made
-		unchecked = sorted({ item.get('target') for item in items if self.run_key(item) not in self.user_skips } - set(self.check_results))
-		if unchecked:
-			self.running = True
-			self.prechecking = True
-			self.stopped = False
-			self.confirming = False
-			self.progress.setValue(0)
-			self.progress.resume()
-			self.status_label.setText('Checking %d target%s with the NSFW filter before the batch…' % (len(unchecked), '' if len(unchecked) == 1 else 's'))
-			if not self.session.run_content_check('batch', unchecked):
-				self.prechecking = False
-				self.running = False
-				self.stop_clock()
-				self.on_busy_changed(self.session.runner.is_running(), self.session.task)
-				self.status_label.setText('Ready')
-			return
 		self.run_batch()
 
 	def confirm_replace(self, replacing : List[Dict[str, Any]]) -> bool:
@@ -2924,7 +2932,7 @@ class BatchPage(SourceSelection, QWidget):
 				continue
 			item.pop('reason', None)
 			item['retried'] = self.status_tab(item)
-			# targets the nsfw check flagged would only be refused, so they are not run, nor ones without a face
+			# targets facefusion refused before would only be refused again, so they are not run, nor ones without a face
 			if self.item_status(item) == 'skip':
 				item['status'] = 'blocked'
 			else:
@@ -2981,7 +2989,7 @@ class BatchPage(SourceSelection, QWidget):
 			if not self.face_then_run:
 				self.running = False
 				self.on_busy_changed(self.session.runner.is_running(), self.session.task)
-				self.finish_pre_check()
+				self.finish_face_check()
 				return
 			self.progress.setValue(0)
 			# let the probe's listeners see the result before the first output starts
@@ -3099,15 +3107,15 @@ class BatchPage(SourceSelection, QWidget):
 		if rows:
 			marked = { self.run_key(self.items[row]) for row in rows } <= self.user_skips
 			self.skip_button.setText('Unskip' if marked else 'Skip')
-			self.skip_button.setEnabled(not self.confirming and not self.prechecking)
+			self.skip_button.setEnabled(not self.confirming)
 			return
 		self.skip_button.setText('Skip')
-		self.skip_button.setEnabled(self.session.runner.is_running() and self.running and self.current >= 0 and not self.confirming and not self.prechecking)
+		self.skip_button.setEnabled(self.session.runner.is_running() and self.running and self.current >= 0 and not self.confirming)
 
 	def toggle_pause(self) -> None:
 		if self.paused:
 			self.resume_batch()
-		elif not self.prechecking and not self.confirming and not self.face_checking:
+		elif not self.confirming and not self.face_checking:
 			self.pause_batch()
 
 	def pause_batch(self) -> None:
@@ -3270,6 +3278,11 @@ class BatchPage(SourceSelection, QWidget):
 			item['status'] = 'blocked'
 			self.stage_bar.pause()
 			self.check_results[item.get('target')] = { 'path': item.get('target'), 'kind': 'video', 'blocked': True, 'rate': self.session.content_rate, 'checked': 0, 'flagged': [], 'previews': [] }
+			# the same video with another source would be scanned in full only to be refused again
+			for other in self.queued():
+				if self.items[other].get('target') == item.get('target'):
+					self.items[other]['status'] = 'blocked'
+					self.refresh_item(other)
 		else:
 			item['status'] = 'failed'
 			self.stage_bar.error()
@@ -3333,7 +3346,7 @@ class BatchPage(SourceSelection, QWidget):
 		else:
 			self.session.notify.emit('warning' if counts.get('failed') else 'success', 'Batch finished in ' + took, '%s in %s' % (summary, self.output_dir()))
 
-	# nsfw check
+	# face and nsfw checks
 
 	def targets_word(self, targets : List[str]) -> str:
 		"""what to call these targets: images, videos or GIFs when they are all of one type, else targets, one of them without the s"""
@@ -3348,58 +3361,32 @@ class BatchPage(SourceSelection, QWidget):
 		if not targets:
 			self.session.notify.emit('warning', 'Nothing to check', 'No target files match the folder and filter, and no files were added to the list.')
 			return
-		self.confirming = False
-		self.progress.setValue(0)
-		self.progress.resume()
-		self.status_label.setText('Checking %d %s with the NSFW filter…' % (len(targets), self.targets_word(targets)))
-		if not self.session.run_content_check('batch', targets):
-			# its message says why, the status goes back to what it was
-			self.status_label.setText('Ready')
+		if not self.session.is_configured() or not self.session.schema:
+			self.session.notify.emit('warning', 'FaceFusion not ready', 'Its options are not loaded yet. Try again in a moment, or see the FaceFusion page.')
+			return
+		self.face_targets = targets
+		if not self.start_face_check(targets, False):
+			# every target was looked at with these face settings before
+			self.progress.resume()
+			self.finish_face_check()
 
 	def on_content_checked(self, owner : str, results : list, exit_code : int) -> None:
-		if owner != 'batch':
+		"""the check after a batch: refused images it flags were nsfw, the rest failed for another reason"""
+		if owner != 'batch' or not self.confirming:
 			return
 		for result in results:
 			self.check_results[result.get('path')] = result
-		if self.prechecking:
-			self.prechecking = False
-			if exit_code == 0:
-				self.progress.setValue(0)
-				# let every listener see the check end before the first output starts
-				QTimer.singleShot(0, self.run_batch)
-				return
-			self.running = False
-			self.stop_clock()
-			self.on_busy_changed(self.session.runner.is_running(), self.session.task)
-			self.refresh_list()
-		if self.confirming:
-			# the check after a batch: refused images it flags were nsfw, the rest failed for another reason
-			self.confirming = False
-			for index, item in enumerate(self.items):
-				result = self.check_results.get(item.get('target'))
-				if item.get('status') == 'failed' and result and result.get('blocked'):
-					item['status'] = 'blocked'
-					self.refresh_item(index)
-			self.finish()
-			return
-		if exit_code == -1:
-			self.progress.pause()
-			self.status_label.setText('NSFW check stopped')
-			return
-		if exit_code != 0:
-			self.progress.error()
-			self.status_label.setText('NSFW check failed (exit code %d). See Console.' % exit_code)
-			return
-		# Pre-Check goes on to look for faces in the targets the nsfw filter let through
-		self.precheck_targets = [ result.get('path') for result in results ]
-		passed = [ result.get('path') for result in results if not result.get('blocked') ]
-		if self.start_face_check(passed, False):
-			return
-		self.finish_pre_check()
+		self.confirming = False
+		for index, item in enumerate(self.items):
+			result = self.check_results.get(item.get('target'))
+			if item.get('status') == 'failed' and result and result.get('blocked'):
+				item['status'] = 'blocked'
+				self.refresh_item(index)
+		self.finish()
 
-	def finish_pre_check(self) -> None:
-		"""says what Pre-Check found: the targets the nsfw filter flagged and the ones with no face, Run Batch skips both"""
-		targets = self.precheck_targets
+	def finish_face_check(self) -> None:
+		"""says what Check Faces found: the targets with no face, which Run Batch skips"""
+		targets = self.face_targets
 		args = self.face_args() if self.session.schema else ()
 		for target in targets:
 			key = self.face_key(target, args)
@@ -3409,25 +3396,15 @@ class BatchPage(SourceSelection, QWidget):
 				self.faceless.pop(target, None)
 		self.progress.setValue(1000)
 		self.refresh_list()
-		flagged = [ target for target in targets if (self.check_results.get(target) or {}).get('blocked') ]
-		faceless = [ target for target in targets if target in self.faceless and target not in flagged ]
+		faceless = [ target for target in targets if target in self.faceless ]
 		# images, videos or GIFs when the check was of one type, such as on a type tab
 		word = self.targets_word(targets)
-		if not flagged and not faceless:
+		if not faceless:
 			which = 'the ' + word if len(targets) == 1 else 'all (%d) %s' % (len(targets), word)
-			self.status_label.setText('✓ Pre-Check passed: no NSFW content and a face in ' + which)
-			self.session.notify.emit('success', 'Pre-Check passed', "FaceFusion's NSFW filter found nothing in %s, and %s a face." % (which, 'it has' if len(targets) == 1 else 'each has'))
+			self.status_label.setText('✓ Found a face in ' + which)
+			self.session.notify.emit('success', 'Face check passed', 'FaceFusion found a face in %s.' % which)
 			return
-		found = []
-		if flagged:
-			found.append('NSFW content in (%d)' % len(flagged))
-		if faceless:
-			found.append('no face in (%d)' % len(faceless))
-		skipped = sum(1 for item in self.items if self.item_status(item) in [ 'skip', 'noface_skip' ])
-		summary = ' and '.join(found)
-		self.status_label.setText('%s %s of (%d) %s. Run Batch skips %s (%d) output%s.%s' % ('⛔' if flagged else '⚠', summary[0].upper() + summary[1:], len(targets), word, 'that' if skipped == 1 else 'those', skipped, '' if skipped == 1 else 's', ' Double-click a ⛔ output to see what was flagged.' if flagged else ''))
-		them = 'it' if len(flagged) + len(faceless) == 1 else 'them'
-		if flagged:
-			show_blocked_bar(self.window(), "FaceFusion's NSFW filter flagged (%d) of the (%d) %s%s. Run Batch will skip %s and make the rest." % (len(flagged), len(targets), word, ', and (%d) more have no face' % len(faceless) if faceless else '', them))
-		else:
-			self.session.notify.emit('warning', 'No face detected', "FaceFusion found no face in (%d) of the (%d) %s with these face settings. Run Batch will skip %s and make the rest." % (len(faceless), len(targets), word, them))
+		skipped = sum(1 for item in self.items if self.item_status(item) == 'noface_skip')
+		self.status_label.setText('⚠ No face in (%d) of (%d) %s. Run Batch skips %s (%d) output%s.' % (len(faceless), len(targets), word, 'that' if skipped == 1 else 'those', skipped, '' if skipped == 1 else 's'))
+		them = 'it' if len(faceless) == 1 else 'them'
+		self.session.notify.emit('warning', 'No face detected', "FaceFusion found no face in (%d) of the (%d) %s with these face settings. Run Batch will skip %s and make the rest." % (len(faceless), len(targets), word, them))
