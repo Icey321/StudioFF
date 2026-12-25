@@ -8,12 +8,12 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, Q
 from PySide6.QtWidgets import QBoxLayout, QFileDialog, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, ComboBox, FluentIcon, IndeterminateProgressBar, LineEdit, PrimaryPushButton, ProgressBar, PushButton, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, SwitchButton, ToolTipFilter, isDarkTheme, themeColor
 
-from ffstudio.media import VideoReader, format_length, format_seconds, is_animated_webp, media_kind, to_pixmap
+from ffstudio.media import AUDIO_EXTENSIONS, VideoReader, format_length, format_seconds, is_animated_webp, media_kind, to_pixmap
 from ffstudio.pages.studio import StudioPage, card_header, elastic, tool_button
 from ffstudio.platforms import show_in_folder
 from ffstudio.session import Session
 from ffstudio.video_clips import SHAPES, CutList, PictureEdit
-from ffstudio.video_export import LOSSLESS_AUDIO, Exporter, automatic_name, can_copy, edited_size, has_sound, image_count, output_extension, output_path, probe_streams, scaled_size, total_seconds
+from ffstudio.video_export import EFFECTS, LOSSLESS_AUDIO, SOUND, Exporter, automatic_name, can_copy, clip_seconds, edited_size, has_sound, image_count, is_edited, output_extension, output_path, probe_streams, scaled_size, total_seconds
 from ffstudio.widgets import MAIN_BAR_HEIGHT, CollapsibleCard, DisabledToolTipFilter, DriveLabel, PreviewView, StatusLabel, add_edit_button, guard_wheel, with_drive_bar
 
 GRAY = ('#707070', '#9a9a9a')
@@ -39,13 +39,15 @@ class Clip:
 		self.height, self.width = frame.shape[:2]
 		self.cuts = CutList(self.frames)
 		self.edit = PictureEdit()
+		# speed, steady and volume, see EFFECTS
+		self.effects = dict(EFFECTS)
 		self.position = 0
 		self.pictures : Dict[int, QPixmap] = {}
 		# what probe_streams found, empty until it has looked
 		self.streams : Dict[str, Any] = {}
 
 	def job(self) -> Dict[str, Any]:
-		return dict({ 'path': self.path, 'parts': self.cuts.ranges(), 'frames': self.frames, 'fps': self.fps, 'width': self.width, 'height': self.height, 'hdr': bool(self.streams.get('hdr')), 'audio': self.streams.get('audio', True) }, **self.edit.job(self.width, self.height))
+		return dict({ 'path': self.path, 'parts': self.cuts.ranges(), 'frames': self.frames, 'fps': self.fps, 'width': self.width, 'height': self.height, 'hdr': bool(self.streams.get('hdr')), 'audio': self.streams.get('audio', True) }, **self.edit.job(self.width, self.height), **self.effects)
 
 
 def open_clip(path : str) -> Optional[Clip]:
@@ -419,6 +421,14 @@ class ClipRow(QWidget):
 				painter.setClipPath(corner)
 				paint_cover(painter, picture, clip.pictures[min(clip.pictures)])
 				painter.restore()
+				if clip.effects.get('speed') != 1:
+					speed = format_speed(clip.effects.get('speed'))
+					badge = QRectF(picture.left() + 3, picture.bottom() - 20, painter.fontMetrics().horizontalAdvance(speed) + 10, 17)
+					painter.setPen(Qt.PenStyle.NoPen)
+					painter.setBrush(QColor(0, 0, 0, 185))
+					painter.drawRoundedRect(badge, 4, 4)
+					painter.setPen(QColor(255, 255, 255))
+					painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, speed)
 			close = index == self.hovered and not self.dragging
 			area = QRectF(rect.left() + 86, rect.top() + 11, rect.width() - (110 if close else 92), 18)
 			painter.setPen(text)
@@ -686,7 +696,7 @@ class VideoCard(SimpleCardWidget):
 		row.setSpacing(6)
 		self.back_button = tool_button(FluentIcon.LEFT_ARROW, 'Previous frame (Left arrow)', self)
 		self.back_button.clicked.connect(lambda: self.step(-1))
-		self.play_button = tool_button(FluentIcon.PLAY_SOLID, 'Play what is kept (Space). A fade between clips only shows in the saved video', self)
+		self.play_button = tool_button(FluentIcon.PLAY_SOLID, 'Play what is kept (Space). Fades, music, steadying and cleaned up sound are only in the saved video', self)
 		self.play_button.clicked.connect(self.toggle_play)
 		self.next_button = tool_button(FluentIcon.RIGHT_ARROW, 'Next frame (Right arrow)', self)
 		self.next_button.clicked.connect(lambda: self.step(1))
@@ -829,6 +839,8 @@ class VideoCard(SimpleCardWidget):
 			text = 'Keeping %s to %s  ·  %.1f s, (%d) frames' % (format_position(ranges[0][0] / clip.fps), format_position(ranges[0][1] / clip.fps), count / clip.fps, count)
 		else:
 			text = 'This clip keeps (%d) parts  ·  %.1f s, (%d) frames' % (len(ranges), count / clip.fps, count)
+		if clip.effects.get('speed') != 1:
+			text += ', plays %.1f s at %s' % (clip_seconds(clip.job()), format_speed(clip.effects.get('speed')))
 		if len(clips) > 1:
 			text += '  ·  all (%d) clips together %s' % (len(clips), format_position(total_seconds({ 'clips': [ clip.job() for clip in clips ], 'join': self.page.edit_panel.join() })))
 		self.keep_label.setText(text)
@@ -913,8 +925,15 @@ class VideoCard(SimpleCardWidget):
 		source = QUrl.fromLocalFile(self.clip.path)
 		if self.player.source() != source:
 			self.player.setSource(source)
+		self.follow_effects()
 		self.player.setPosition(self.play_time(frame))
 		self.player.play()
+
+	def follow_effects(self) -> None:
+		"""plays at the clip's speed and volume, the player cannot go over full volume"""
+		if self.player and self.clip:
+			self.player.setPlaybackRate(self.clip.effects.get('speed'))
+			self.audio_output.setVolume(min(1.0, self.clip.effects.get('volume')))
 
 	def play_next(self) -> None:
 		"""a kept part is over: on to the next one, then to the next clip, and at the very end it stops"""
@@ -1037,6 +1056,10 @@ def format_fps(fps : float) -> str:
 	return ('%.2f' % fps).rstrip('0').rstrip('.')
 
 
+def format_speed(speed : float) -> str:
+	return '%g×' % speed
+
+
 class ButtonLine(QWidget):
 	"""a name and a few buttons beside it"""
 
@@ -1054,8 +1077,62 @@ class ButtonLine(QWidget):
 			layout.addWidget(button)
 
 
+class MusicLine(QWidget):
+	"""the music file, with a button to choose it and one to take it out"""
+	changed = Signal()
+
+	def __init__(self, page : 'EditorPage', parent : QWidget) -> None:
+		super().__init__(parent)
+		self.page = page
+		self.path = ''
+		layout = QHBoxLayout(self)
+		layout.setContentsMargins(0, 0, 0, 0)
+		layout.setSpacing(6)
+		layout.addWidget(BodyLabel('Music', self))
+		self.file_label = CaptionLabel('', self)
+		self.file_label.setTextColor(*GRAY)
+		self.file_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+		self.file_label.setMinimumWidth(1)
+		self.file_label.installEventFilter(ToolTipFilter(self.file_label))
+		layout.addWidget(self.file_label, 1)
+		self.remove_button = tool_button(FluentIcon.CLOSE, 'No music, the file itself stays', self)
+		self.remove_button.clicked.connect(lambda: self.set_path(''))
+		layout.addWidget(self.remove_button)
+		self.choose_button = PushButton('Choose', self)
+		self.choose_button.setToolTip('Choose a music file. It starts over until the video ends')
+		self.choose_button.installEventFilter(ToolTipFilter(self.choose_button))
+		self.choose_button.clicked.connect(self.browse)
+		layout.addWidget(self.choose_button)
+		self.show_name()
+
+	def browse(self) -> None:
+		folder = os.path.dirname(self.path) or self.page.session.config.get('last_music_folder') or os.path.expanduser('~')
+		path, _ = QFileDialog.getOpenFileName(self, 'Choose music', folder, 'Music (%s);;All files (*)' % ' '.join('*' + ext for ext in sorted(AUDIO_EXTENSIONS)))
+		if path:
+			self.use(os.path.normpath(path))
+
+	def use(self, path : str) -> None:
+		if not probe_streams(path).get('audio'):
+			self.page.session.notify.emit('error', 'No sound in this file', '%s cannot be used as music.' % os.path.basename(path))
+			return
+		self.page.session.config.set('last_music_folder', os.path.dirname(path))
+		self.set_path(path)
+
+	def set_path(self, path : str) -> None:
+		if path != self.path:
+			self.path = path
+			self.show_name()
+			self.changed.emit()
+
+	def show_name(self) -> None:
+		name = os.path.basename(self.path)
+		self.file_label.setText(self.file_label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 150))
+		self.file_label.setToolTip(self.path)
+		self.remove_button.setEnabled(bool(self.path))
+
+
 class EditPanel(QWidget):
-	"""what is done to the clips: how they are joined, and the current clip's crop and turns"""
+	"""what is done to the clips: how they are joined, the current clip's crop, speed and steadying, and the sound"""
 	# the join changed, or a picture did
 	join_changed = Signal()
 	picture_changed = Signal()
@@ -1068,6 +1145,9 @@ class EditPanel(QWidget):
 		layout = QVBoxLayout(self)
 		layout.setContentsMargins(0, 0, 0, 0)
 		layout.setSpacing(10)
+		self.all_line = OptionLine('Apply to All Clips', self, hint = 'Crop, speed, steady and clip volume')
+		self.all_line.changed.connect(lambda: self.change(lambda clip: None))
+		layout.addWidget(self.all_line)
 		self.join_card = CollapsibleCard('Join', '', FluentIcon.LINK, stored.get('join_open') is not False, self)
 		self.lines =\
 		{
@@ -1090,21 +1170,58 @@ class EditPanel(QWidget):
 		self.shape_line.changed.connect(lambda: self.change(lambda clip: clip.edit.set_shape(self.shape_line.value(), clip.width, clip.height)))
 		self.rotate_line = ButtonLine('Rotate', [ ('Left', 'A quarter turn to the left', lambda: self.turn(False)), ('Right', 'A quarter turn to the right', lambda: self.turn(True)) ], self.crop_card)
 		self.flip_line = ButtonLine('Flip', [ ('Sideways', 'Swap left and right, like a mirror', lambda: self.flip(True)), ('Upside Down', 'Swap top and bottom', lambda: self.flip(False)) ], self.crop_card)
-		self.all_line = OptionLine('Apply to All Clips', self.crop_card)
-		self.all_line.changed.connect(lambda: self.change(lambda clip: None))
 		self.reset_button = PushButton(FluentIcon.CANCEL, 'Reset', self.crop_card)
 		self.reset_button.clicked.connect(self.reset)
-		for widget in [ self.shape_line, self.rotate_line, self.flip_line, self.all_line, self.reset_button ]:
+		for widget in [ self.shape_line, self.rotate_line, self.flip_line, self.reset_button ]:
 			self.crop_card.add_widget(widget)
 		layout.addWidget(self.crop_card)
+
+		self.speed_card = CollapsibleCard('Speed', '', FluentIcon.SPEED_HIGH, bool(stored.get('speed_open')), self)
+		self.steady_card = CollapsibleCard('Steady', '', FluentIcon.MOVE, bool(stored.get('steady_open')), self)
+		self.sound_card = CollapsibleCard('Sound', '', FluentIcon.VOLUME, bool(stored.get('sound_open')), self)
+		# what belongs to one clip, by its name in EFFECTS
+		self.effect_lines =\
+		{
+			'speed': OptionLine('Speed', self.speed_card, [ (speed, '%s%s' % (format_speed(speed), note)) for speed, note in [ (0.25, ' (Slow)'), (0.5, ' (Slow)'), (0.75, ' (Slow)'), (1.0, ' (Normal)'), (1.25, ' (Fast)'), (1.5, ' (Fast)'), (2.0, ' (Fast)'), (4.0, ' (Fast)') ] ]),
+			'smooth': OptionLine('Smooth Slow Motion', self.speed_card, hint = 'Makes the frames in between. Slow to save.'),
+			'pitch': OptionLine('Keep Voice Pitch', self.speed_card),
+			'steady': OptionLine('Steady a Shaky Video', self.steady_card, [ ('off', 'Off'), ('light', 'Light'), ('medium', 'Medium'), ('strong', 'Strong') ], 'Shows in the saved video'),
+			'edges': OptionLine('Edges', self.steady_card, [ ('zoom', 'Zoom in a little'), ('black', 'Black edges') ]),
+			'volume': OptionLine('Clip Volume', self.sound_card, [ (0.0, 'Mute'), (0.25, '25%'), (0.5, '50%'), (0.75, '75%'), (1.0, '100%'), (1.5, '150%'), (2.0, '200%') ])
+		}
+		# what belongs to the sound of the whole video, by its name in SOUND. not kept for the next video, which would sound different unasked
+		self.sound_lines =\
+		{
+			'noise': OptionLine('Reduce Noise', self.sound_card, [ ('off', 'Off'), ('light', 'Light'), ('strong', 'Strong') ], 'Hiss, hum and wind'),
+			'even': OptionLine('Even Out Volume', self.sound_card, hint = 'Quiet and loud clips sound alike'),
+			'fade': OptionLine('Fade In & Out', self.sound_card, [ (0.0, 'Off'), (0.5, '0.5 s'), (1.0, '1 s'), (2.0, '2 s') ]),
+			'keep': OptionLine('Video Sound', self.sound_card, [ (True, 'Keep, music under it'), (False, 'Replace with music') ]),
+			'music_volume': OptionLine('Music Volume', self.sound_card, [ (0.1, '10%'), (0.25, '25%'), (0.5, '50%'), (0.75, '75%'), (1.0, '100%') ])
+		}
+		self.music_line = MusicLine(page, self.sound_card)
+		self.music_line.changed.connect(self.on_sound_changed)
+		for name, line in self.effect_lines.items():
+			line.set_value(EFFECTS[name])
+			line.changed.connect(lambda name = name: self.change(lambda clip: clip.effects.update({ name: self.effect_lines[name].value() })))
+		for name, line in self.sound_lines.items():
+			line.set_value(SOUND[name])
+			line.changed.connect(self.on_sound_changed)
+		effects, sounds = self.effect_lines, self.sound_lines
+		for card, lines in [ (self.speed_card, [ effects['speed'], effects['smooth'], effects['pitch'] ]), (self.steady_card, [ effects['steady'], effects['edges'] ]), (self.sound_card, [ effects['volume'], sounds['noise'], sounds['even'], sounds['fade'], self.music_line, sounds['keep'], sounds['music_volume'] ]) ]:
+			card.body_layout.setSpacing(10)
+			for line in lines:
+				if isinstance(line, OptionLine) and not line.is_switch:
+					line.control.setFixedWidth(170)
+				card.add_widget(line)
+			layout.addWidget(card)
 		layout.addStretch(1)
-		for card in [ self.join_card, self.crop_card ]:
+		for card in [ self.join_card, self.crop_card, self.speed_card, self.steady_card, self.sound_card ]:
 			card.toggled.connect(self.store)
 		self.crop_card.toggled.connect(lambda _: self.page.video_card.refresh_crop())
 
 	def store(self, *_) -> None:
 		stored = { name: line.wanted for name, line in self.lines.items() }
-		self.page.session.config.set('editor_edit', dict(stored, join_open = not self.join_card.body.isHidden(), crop_open = self.is_crop_open()))
+		self.page.session.config.set('editor_edit', dict(stored, join_open = not self.join_card.body.isHidden(), crop_open = self.is_crop_open(), speed_open = not self.speed_card.body.isHidden(), steady_open = not self.steady_card.body.isHidden(), sound_open = not self.sound_card.body.isHidden()))
 
 	def is_crop_open(self) -> bool:
 		return not self.crop_card.body.isHidden()
@@ -1112,13 +1229,27 @@ class EditPanel(QWidget):
 	def join(self) -> Dict[str, Any]:
 		return { name: line.value() for name, line in self.lines.items() }
 
+	def mix(self) -> Dict[str, Any]:
+		"""the sound of the whole video, see SOUND"""
+		return dict({ name: line.value() for name, line in self.sound_lines.items() }, music = self.music_line.path)
+
+	def on_sound_changed(self) -> None:
+		self.refresh()
+		self.join_changed.emit()
+
+	def start_over(self) -> None:
+		"""the sound choices belong to the videos that were on the page"""
+		for name, line in self.sound_lines.items():
+			line.set_value(SOUND[name])
+		self.music_line.set_path('')
+
 	def on_join_changed(self) -> None:
 		self.store()
 		self.refresh()
 		self.join_changed.emit()
 
 	def change(self, action : Callable[[Clip], None]) -> None:
-		"""does something to the current clip's picture, and with Apply to All Clips on, gives every clip the same"""
+		"""does something to the current clip's picture, and with Apply to All Clips on, gives every clip the same. speed, steadying and volume go the same way"""
 		clip = self.page.video_card.clip
 		if clip:
 			action(clip)
@@ -1131,6 +1262,7 @@ class EditPanel(QWidget):
 			for other in self.page.clips:
 				if other is not clip:
 					other.edit.copy_from(clip.edit, other.width, other.height)
+					other.effects = dict(clip.effects)
 
 	def applies_to_all(self) -> bool:
 		return len(self.page.clips) > 1 and self.all_line.value()
@@ -1167,6 +1299,33 @@ class EditPanel(QWidget):
 		notes += [ 'turned' ] if edit.rotate else []
 		notes += [ 'flipped' ] if edit.flip_h or edit.flip_v else []
 		self.crop_card.set_subtitle('  ·  '.join(notes))
+
+		effects, lines = clip.effects if clip else EFFECTS, self.effect_lines
+		for card in [ self.speed_card, self.steady_card, self.sound_card ]:
+			card.setEnabled(clip is not None)
+		for name, line in lines.items():
+			line.set_value(effects.get(name))
+		silent = bool(clip) and clip.streams.get('audio') is False
+		all_silent = bool(clips) and all(other.streams.get('audio') is False for other in clips)
+		music = self.music_line.path
+		replaced = 'The music replaces it' if music and not self.sound_lines['keep'].value() and not all_silent else ''
+		lines['smooth'].lock('' if effects.get('speed') < 1 else 'Only for slow motion')
+		lines['pitch'].lock('This clip has no sound' if silent else replaced or ('' if effects.get('speed') != 1 else 'Only when the speed changes'))
+		lines['edges'].lock('' if effects.get('steady') != 'off' else 'Only when steadying')
+		lines['volume'].lock('This clip has no sound' if silent else replaced)
+		no_sound = 'No clip has sound' if all_silent else replaced
+		self.sound_lines['noise'].lock(no_sound)
+		self.sound_lines['even'].lock(no_sound)
+		self.sound_lines['fade'].lock('No clip has sound' if all_silent and not music else '')
+		self.sound_lines['keep'].lock('Choose music first' if not music else 'No clip has sound' if all_silent else '')
+		self.sound_lines['music_volume'].lock('' if music else 'Choose music first')
+		self.speed_card.set_subtitle(format_speed(effects.get('speed')) if effects.get('speed') != 1 else '')
+		self.steady_card.set_subtitle(effects.get('steady').capitalize() if effects.get('steady') != 'off' else '')
+		notes = [ 'music' ] if music else []
+		notes += [ 'less noise' ] if self.sound_lines['noise'].value() != 'off' and not no_sound else []
+		notes += [ 'evened out' ] if self.sound_lines['even'].value() and not no_sound else []
+		self.sound_card.set_subtitle('  ·  '.join(notes))
+		self.page.video_card.follow_effects()
 
 
 class SavePanel(QWidget):
@@ -1277,7 +1436,7 @@ class SavePanel(QWidget):
 		silent = bool(job.get('clips')) and not has_sound(job)
 		reason = ''
 		if job.get('clips') and not can_copy(job):
-			reason = 'Only for one clip' if len(job.get('clips')) > 1 else 'Only for one part, nothing cut out' if len(job.get('clips')[0].get('parts')) > 1 else 'A GIF has to be converted' if job.get('clips')[0].get('path').lower().endswith('.gif') else 'Not with a crop or a turn'
+			reason = 'Only for one clip' if len(job.get('clips')) > 1 else 'Only for one part, nothing cut out' if len(job.get('clips')[0].get('parts')) > 1 else 'A GIF has to be converted' if job.get('clips')[0].get('path').lower().endswith('.gif') else 'Not with a crop or a turn' if is_edited(job.get('clips')[0]) else 'Not with a change to speed, steadying or sound'
 		video['copy'].lock(reason)
 		copying = video['copy'].value() and not reason
 		for name in [ 'format', 'quality', 'size', 'fps' ]:
@@ -1483,6 +1642,7 @@ class EditorPage(QWidget):
 	def clear(self) -> None:
 		clips, self.clips = self.clips, []
 		self.name_edit.clear()
+		self.edit_panel.start_over()
 		self.show_clip(None)
 		for clip in clips:
 			self.close_clip(clip)
@@ -1515,6 +1675,7 @@ class EditorPage(QWidget):
 		clip = self.clips.pop(index)
 		if not self.clips:
 			self.name_edit.clear()
+			self.edit_panel.start_over()
 		if clip is self.video_card.clip:
 			self.show_clip(self.clips[min(index, len(self.clips) - 1)] if self.clips else None)
 		else:
@@ -1526,7 +1687,7 @@ class EditorPage(QWidget):
 		self.refresh_all()
 
 	def job_clips(self) -> Dict[str, Any]:
-		return { 'clips': [ clip.job() for clip in self.clips ], 'join': self.edit_panel.join() if len(self.clips) > 1 else {} }
+		return { 'clips': [ clip.job() for clip in self.clips ], 'join': self.edit_panel.join() if len(self.clips) > 1 else {}, 'mix': self.edit_panel.mix() }
 
 	def refresh_all(self) -> None:
 		"""everything that follows from the clips, their cuts and their pictures"""
@@ -1634,6 +1795,10 @@ class EditorPage(QWidget):
 		gone = next((clip.path for clip in self.clips if not os.path.isfile(clip.path)), '')
 		if gone:
 			self.session.notify.emit('error', 'The video is gone', '%s was moved or deleted.' % os.path.basename(gone))
+			return
+		music = self.edit_panel.music_line.path
+		if music and not os.path.isfile(music):
+			self.session.notify.emit('error', 'The music is gone', '%s was moved or deleted.' % os.path.basename(music))
 			return
 		if sum(len(clip.cuts.ranges()) for clip in self.clips) > MAX_PARTS:
 			self.session.notify.emit('warning', 'Too many parts', 'One save can put together (%d) parts. Save the first half, then join it with the rest.' % MAX_PARTS)

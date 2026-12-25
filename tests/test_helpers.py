@@ -549,7 +549,7 @@ class VideoExportTest(unittest.TestCase):
 		if not video_export.output_extension(job):
 			os.makedirs(target)
 		for args in video_export.build_commands(job, target):
-			result = subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-y' ] + args, capture_output = True, text = True)
+			result = subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-y' ] + args, capture_output = True, text = True, cwd = self.folder)
 			self.assertEqual(result.returncode, 0, result.stderr)
 		return target
 
@@ -602,6 +602,103 @@ class VideoExportTest(unittest.TestCase):
 			self.assertEqual(numbers[-4:], [ 36, 37, 38, 39 ])
 		pictures = dict(cut, kind = 'images', options = { 'format': 'png', 'every': 'all', 'size': None })
 		self.assertEqual(len(os.listdir(self.run_job(pictures, 'part frames'))), video_export.image_count(pictures, 'all'))
+
+	def test_speed(self) -> None:
+		self.read_levels()
+		options = { 'format': 'mp4', 'quality': 'high', 'size': None, 'fps': None, 'sound': True, 'copy': False }
+		for speed, smooth, parts in [ (2.0, False, [ (10, 40) ]), (0.5, False, [ (10, 20), (30, 35) ]), (0.25, True, [ (10, 20) ]), (4.0, False, [ (5, 6) ]), (0.5, True, [ (5, 7) ]), (1.5, False, [ (0, 60) ]) ]:
+			with self.subTest(speed = speed, smooth = smooth):
+				job = { 'kind': 'video', 'options': options, 'clips': [ self.clip(*parts, speed = speed, smooth = smooth) ] }
+				path = self.run_job(job, 'speed %s %s.mp4' % (speed, smooth))
+				numbers = self.frame_numbers(path)
+				self.assertEqual(len(numbers), max(1, round(sum(end - start for start, end in parts) / speed)))
+				# faster takes one of the frames that share a place
+				self.assertLessEqual(numbers[0] - parts[0][0], speed / 2)
+				self.assertLessEqual(parts[-1][1] - 1 - numbers[-1], max(1, speed - 1))
+				self.assertEqual(numbers, sorted(numbers))
+				self.assertAlmostEqual(self.length(path, 'a:0'), len(numbers) * 1001 / 30000, delta = 0.03)
+		# beside a clip at its own speed, with a fade
+		job = { 'kind': 'video', 'options': options, 'clips': [ self.clip((0, 30), speed = 0.5), self.clip((30, 60)) ], 'join': { 'style': 'fade', 'seconds': 0.25, 'fit': 'bars' } }
+		self.assertEqual(len(self.frame_numbers(self.run_job(job, 'mixed speeds.mp4'))), 60 + 30 - 7)
+
+	def sound(self, path : str) -> numpy.ndarray:
+		output = subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-i', path, '-ac', '1', '-ar', '48000', '-f', 'f32le', '-' ], capture_output = True).stdout
+		return numpy.frombuffer(output, numpy.float32)
+
+	def loudness(self, sound : numpy.ndarray) -> float:
+		return float(numpy.sqrt((sound ** 2).mean()))
+
+	def pitch(self, sound : numpy.ndarray) -> float:
+		return float(numpy.abs(numpy.fft.rfft(sound)).argmax() * 48000 / len(sound))
+
+	def tone(self, name : str, frequency : int, seconds : float, volume : float) -> str:
+		path = os.path.join(self.folder, name)
+		subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-f', 'lavfi', '-i', 'aevalsrc=%s*sin(2*PI*%d*t):s=48000:d=%s' % (volume, frequency, seconds), path ], check = True)
+		return path
+
+	def test_sound(self) -> None:
+		def make(name : str, clips : list, **mix) -> numpy.ndarray:
+			return self.sound(self.run_job({ 'kind': 'audio', 'options': { 'format': 'wav', 'quality': 'high' }, 'clips': clips, 'mix': mix, 'join': { 'style': 'cut' } }, name + '.wav'))
+
+		loud, quiet = self.tone('loud.wav', 500, 4, 0.4), self.tone('quiet.wav', 500, 4, 0.02)
+		def clip(path : str, **changes) -> dict:
+			return self.clip((0, 40), path = path, frames = 40, fps = 10.0, **changes)
+		plain = make('plain', [ clip(loud) ])
+		self.assertAlmostEqual(self.loudness(make('half', [ clip(loud, volume = 0.5) ])) / self.loudness(plain), 0.5, 1)
+		self.assertEqual(self.loudness(make('mute', [ clip(loud, volume = 0.0) ])), 0)
+		for speed in [ 0.25, 0.5, 2.0, 4.0 ]:
+			kept, changed = make('kept %s' % speed, [ clip(loud, speed = speed) ]), make('changed %s' % speed, [ clip(loud, speed = speed, pitch = False) ])
+			self.assertAlmostEqual(len(kept) / 48000, 4 / speed, 2)
+			self.assertAlmostEqual(self.pitch(kept), 500, delta = 10)
+			self.assertAlmostEqual(self.pitch(changed), 500 * speed, delta = 10)
+		# evened out, and the clip's own volume still counts
+		even = make('even', [ clip(loud), clip(quiet) ], even = True)
+		self.assertAlmostEqual(self.loudness(even[48000:180000]) / self.loudness(even[240000:372000]), 1, delta = 0.25)
+		even = make('even half', [ clip(loud), clip(quiet, volume = 0.5) ], even = True)
+		self.assertAlmostEqual(self.loudness(even[240000:372000]) / self.loudness(even[48000:180000]), 0.5, delta = 0.15)
+		# music of a second starts over until the end, under the sound or in its place
+		music = self.tone('music.wav', 2000, 1, 0.4)
+		replaced = make('replaced', [ clip(loud), clip(quiet) ], music = music, keep = False, music_volume = 1.0)
+		self.assertAlmostEqual(len(replaced) / 48000, 8, 2)
+		self.assertAlmostEqual(self.pitch(replaced), 2000, delta = 10)
+		self.assertAlmostEqual(self.loudness(replaced[240000:280000]), self.loudness(plain), delta = 0.05)
+		self.assertLess(self.loudness(replaced[-2400:]), 0.02)
+		under = numpy.abs(numpy.fft.rfft(make('under', [ clip(loud) ], music = music, music_volume = 0.25)[:96000]))
+		self.assertAlmostEqual(under[4000] / under[1000], 0.25, delta = 0.05)
+		faded = make('faded', [ clip(loud) ], fade = 1.0)
+		self.assertLess(max(self.loudness(faded[:2400]), self.loudness(faded[-2400:])), 0.03)
+		self.assertAlmostEqual(self.loudness(faded[72000:96000]), self.loudness(plain), 2)
+		# hiss goes, the tone stays
+		hiss = os.path.join(self.folder, 'hiss.wav')
+		subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-f', 'lavfi', '-i', 'aevalsrc=0.3*sin(2*PI*500*t)*gt(t\\,2)+0.02*(random(0)*2-1):s=48000:d=4', hiss ], check = True)
+		before = self.sound(hiss)
+		for noise, share in [ ('light', 0.5), ('strong', 0.3) ]:
+			after = make(noise, [ clip(hiss) ], noise = noise)
+			self.assertLess(self.loudness(after[48000:86400]) / self.loudness(before[48000:86400]), share)
+			self.assertGreater(self.loudness(after[120000:]) / self.loudness(before[120000:]), 0.8)
+
+	def test_steady(self) -> None:
+		# a window that shakes over a still picture
+		random = numpy.random.RandomState(1)
+		ground = cv2.GaussianBlur(random.randint(0, 255, (400, 500, 3)).astype(numpy.uint8), (0, 0), 3)
+		ground = cv2.normalize(ground, None, 0, 255, cv2.NORM_MINMAX)
+		frames = b''.join(ground[40 + y:280 + y, 40 + x:360 + x].tobytes() for x, y in random.randint(-6, 7, (40, 2)).tolist())
+		self.source = os.path.join(self.folder, 'shaky.mp4')
+		subprocess.run([ self.ffmpeg, '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', '320x240', '-r', '20', '-i', '-', '-crf', '10', '-pix_fmt', 'yuv420p', self.source ], input = frames, check = True)
+
+		def movement(path : str) -> float:
+			reader = cv2.VideoCapture(path)
+			grays = [ numpy.float32(cv2.cvtColor(reader.read()[1], cv2.COLOR_BGR2GRAY)[40:200, 40:280]) for _ in range(30) ]
+			reader.release()
+			return float(numpy.mean([ numpy.hypot(*cv2.phaseCorrelate(first, second)[0]) for first, second in zip(grays, grays[1:]) ]))
+
+		shaky = movement(self.source)
+		options = { 'format': 'mp4', 'quality': 'high', 'size': None, 'fps': None, 'sound': False, 'copy': False }
+		clip = dict(frames = 40, fps = 20.0, width = 320, height = 240, audio = False)
+		for name, parts, changes in [ ('zoom', [ (0, 40) ], {}), ('black', [ (0, 40) ], { 'edges': 'black' }), ('parts', [ (0, 18), (20, 40) ], {}), ('slow', [ (0, 40) ], { 'speed': 0.5 }) ]:
+			with self.subTest(name = name):
+				path = self.run_job({ 'kind': 'video', 'options': options, 'clips': [ self.clip(*parts, **dict(clip, steady = 'strong', **changes)) ] }, name + '.mp4')
+				self.assertLess(movement(path), shaky * 0.4)
 
 	def test_turned_and_cropped(self) -> None:
 		# a colored corner shows where the picture went

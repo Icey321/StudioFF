@@ -25,7 +25,7 @@ FaceFusion itself is not included: install FaceFusion v4 separately, then point 
 - **Studio**: swap faces in one image, video or GIF. Turn processors on, drag them into order, preview one frame (about 2 s once the models are loaded), then **Start**.
 - **Batch**: every source face × every target in a folder, with a live preview and **Pause** / **Resume**. One failed target doesn't stop the rest.
 - **Webcam**: live face swap on your camera, also as a virtual camera for Zoom, Discord, Teams or OBS. Runs alongside Studio and Batch. Speed depends on the graphics card.
-- **Video Editor**: trim a video, cut parts out of its middle, join several with a cut or a fade, crop it to a phone or square shape, rotate or flip it, convert it (MP4, MOV, MKV, WebM, AVI), or save it as a GIF, animated WebP, pictures or just the sound. One button sends the result to Studio.
+- **Video Editor**: trim a video, cut parts out of its middle, join several with a cut or a fade, crop it to a phone or square shape, rotate or flip it, slow it down or speed it up, steady a shaky one, clean up its sound or add music, convert it (MP4, MOV, MKV, WebM, AVI), or save it as a GIF, animated WebP, pictures or just the sound. One button sends the result to Studio.
 - **Face mapping**: give each person in the target their own face, or swap two people with each other.
 - **Group photos as sources**: one thumbnail per face, so you pick the one you want.
 - **More file types**: GIF, animated WebP, AVIF, HEIC, JFIF, FLV and MPG, converted for FaceFusion and back.

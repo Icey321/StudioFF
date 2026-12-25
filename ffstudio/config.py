@@ -124,6 +124,7 @@ DEFAULT_CONFIG : Dict[str, Any] =\
 	# how clips are joined and which groups of the Edit tab are open, and the tab that was last open
 	'editor_edit': {},
 	'editor_tab': 'edit',
+	'last_music_folder': '',
 	'editor_output_dir': '',
 	'editor_muted': False,
 	'last_editor_folder': ''
