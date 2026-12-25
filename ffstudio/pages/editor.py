@@ -3,17 +3,19 @@ import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
+import numpy
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QBoxLayout, QFileDialog, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CaptionLabel, ComboBox, FluentIcon, IndeterminateProgressBar, LineEdit, PrimaryPushButton, ProgressBar, PushButton, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, SwitchButton, ToolTipFilter, isDarkTheme, themeColor
+from qfluentwidgets import BodyLabel, CaptionLabel, ComboBox, FluentIcon, IconWidget, IndeterminateProgressBar, LineEdit, PrimaryPushButton, ProgressBar, PushButton, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, Slider, SwitchButton, ToolTipFilter, isDarkTheme, themeColor
 
 from ffstudio.media import AUDIO_EXTENSIONS, VideoReader, format_length, format_seconds, is_animated_webp, media_kind, to_pixmap
 from ffstudio.pages.studio import StudioPage, card_header, elastic, tool_button
 from ffstudio.platforms import show_in_folder
 from ffstudio.session import Session
 from ffstudio.video_clips import SHAPES, CutList, PictureEdit
-from ffstudio.video_export import EFFECTS, LOSSLESS_AUDIO, SOUND, Exporter, automatic_name, can_copy, clip_seconds, edited_size, has_sound, image_count, is_edited, output_extension, output_path, probe_streams, scaled_size, total_seconds
+from ffstudio.video_export import EFFECTS, LOSSLESS_AUDIO, PICTURE, SOUND, SUBTITLES, Exporter, automatic_name, can_copy, canvas_size, clip_seconds, color_values, edited_size, has_sound, image_count, is_drawn_on, is_edited, item_opacity, output_extension, output_path, output_time, probe_streams, scaled_size, total_seconds
+from ffstudio.video_text import COLORS, LARGEST, LOGO_EXTENSIONS, SMALLEST, SUBTITLE_FORMATS, Item, item_rect, paint_item, paint_subtitle, read_subtitles
 from ffstudio.widgets import MAIN_BAR_HEIGHT, CollapsibleCard, DisabledToolTipFilter, DriveLabel, PreviewView, StatusLabel, add_edit_button, guard_wheel, with_drive_bar
 
 GRAY = ('#707070', '#9a9a9a')
@@ -39,15 +41,18 @@ class Clip:
 		self.height, self.width = frame.shape[:2]
 		self.cuts = CutList(self.frames)
 		self.edit = PictureEdit()
-		# speed, steady and volume, see EFFECTS
+		# speed, steady, volume and the look of the picture, see EFFECTS
 		self.effects = dict(EFFECTS)
+		# its subtitle file and what is in it as (start, end, text) in seconds
+		self.subtitles = ''
+		self.cues : List[Tuple[float, float, str]] = []
 		self.position = 0
 		self.pictures : Dict[int, QPixmap] = {}
 		# what probe_streams found, empty until it has looked
 		self.streams : Dict[str, Any] = {}
 
 	def job(self) -> Dict[str, Any]:
-		return dict({ 'path': self.path, 'parts': self.cuts.ranges(), 'frames': self.frames, 'fps': self.fps, 'width': self.width, 'height': self.height, 'hdr': bool(self.streams.get('hdr')), 'audio': self.streams.get('audio', True) }, **self.edit.job(self.width, self.height), **self.effects)
+		return dict({ 'path': self.path, 'parts': self.cuts.ranges(), 'frames': self.frames, 'fps': self.fps, 'width': self.width, 'height': self.height, 'hdr': bool(self.streams.get('hdr')), 'audio': self.streams.get('audio', True) }, **self.edit.job(self.width, self.height), **self.effects, cues = self.cues)
 
 
 def open_clip(path : str) -> Optional[Clip]:
@@ -57,6 +62,18 @@ def open_clip(path : str) -> Optional[Clip]:
 		reader.release()
 		return None
 	return Clip(path, reader, frame)
+
+
+def color_frame(frame, clip : Clip, weights : Tuple[float, float, float] = (0.114, 0.587, 0.299)):
+	"""the frame with its colors changed the way ffmpeg's eq filter does it, which works on brightness and color apart.
+	weights is how much blue, green and red count for the brightness, cv2 reads every video with these"""
+	brightness, contrast, saturation = color_values(clip.effects)
+	if (brightness, contrast, saturation) == (0, 1, 1):
+		return frame
+	matrix = numpy.eye(3, dtype = numpy.float32) * saturation + (contrast - saturation) * numpy.array(weights, numpy.float32)
+	# video keeps black at 16 and white at 235 of 255
+	shift = (contrast * (16 / 255 - 0.5) + 0.5 + brightness - 16 / 255) * 255 * 255 / 219
+	return cv2.transform(frame, numpy.hstack([ matrix, numpy.full((3, 1), shift, numpy.float32) ]))
 
 
 def turn_frame(frame, edit : PictureEdit):
@@ -547,6 +564,125 @@ class CropOverlay(QWidget):
 			painter.drawText(label, Qt.AlignmentFlag.AlignCenter, text)
 
 
+class DrawOverlay(QWidget):
+	"""the texts, logos and subtitles over the picture. while Text & Logo is open they can be picked, dragged and sized,
+	the mouse goes to the picture below everywhere else"""
+	CATCH = 11
+
+	def __init__(self, page : 'EditorPage', preview : PreviewView) -> None:
+		super().__init__(preview)
+		self.page = page
+		self.preview = preview
+		# 'move', or the corner the mouse drags as (side, side) with -1 for left and top, 1 for right and bottom
+		self.handle : Any = None
+		self.grab = QPointF()
+		self.setMouseTracking(True)
+		self.hide()
+
+	def is_editing(self) -> bool:
+		return self.page.is_placing() and not self.page.video_card.playing
+
+	def corner_at(self, position : QPointF) -> Any:
+		item = self.page.item
+		if not item or not self.is_editing():
+			return None
+		rect = item_rect(item.job(self.page.clips), self.preview.image_rect())
+		for side_x in [ -1, 1 ]:
+			for side_y in [ -1, 1 ]:
+				corner = QPointF(rect.left() if side_x < 0 else rect.right(), rect.top() if side_y < 0 else rect.bottom())
+				if abs(corner.x() - position.x()) <= self.CATCH and abs(corner.y() - position.y()) <= self.CATCH:
+					return side_x, side_y
+		return None
+
+	def item_at(self, position : QPointF) -> Optional[Item]:
+		"""the topmost one that shows here, the picked one first"""
+		if not self.is_editing():
+			return None
+		job, seconds = self.page.output_moment()
+		items = [ item for item in [ self.page.item ] + self.page.items[::-1] if item ]
+		return next((item for item in items if (item is self.page.item or item_opacity(job, item.job(self.page.clips), seconds) > 0) and item_rect(item.job(self.page.clips), self.preview.image_rect()).contains(position)), None)
+
+	def mousePressEvent(self, event) -> None:
+		self.handle = None
+		if event.button() == Qt.MouseButton.LeftButton:
+			position = event.position()
+			corner = self.corner_at(position)
+			item = self.page.item if corner else self.item_at(position)
+			if item:
+				self.page.pick_item(item)
+				self.handle = corner or 'move'
+				self.grab = item_rect(item.job(self.page.clips), self.preview.image_rect()).center() - position
+				self.page.setFocus()
+		if not self.handle:
+			event.ignore()
+
+	def mouseMoveEvent(self, event) -> None:
+		position = event.position()
+		if not self.handle:
+			corner = self.corner_at(position)
+			self.setCursor(Qt.CursorShape.PointingHandCursor if not corner and not self.item_at(position) else Qt.CursorShape.SizeAllCursor if not corner else Qt.CursorShape.SizeFDiagCursor if corner[0] == corner[1] else Qt.CursorShape.SizeBDiagCursor)
+			return
+		item, area = self.page.item, self.preview.image_rect()
+		if self.handle == 'move':
+			middle = position + self.grab
+			item.x = min(1.0, max(0.0, (middle.x() - area.left()) / area.width()))
+			item.y = min(1.0, max(0.0, (middle.y() - area.top()) / area.height()))
+		else:
+			# the opposite corner stays where it is
+			side_x, side_y = self.handle
+			rect = item_rect(item.job(self.page.clips), area)
+			fixed = QPointF(rect.right() if side_x < 0 else rect.left(), rect.bottom() if side_y < 0 else rect.top())
+			scale = max((position.x() - fixed.x()) * side_x / rect.width(), (position.y() - fixed.y()) * side_y / rect.height())
+			height = min(LARGEST * area.height(), max(SMALLEST * area.height(), rect.height() * scale), area.width() * rect.height() / rect.width())
+			width = height * rect.width() / rect.height()
+			item.size = height / area.height()
+			item.x = min(1.0, max(0.0, (fixed.x() + side_x * width / 2 - area.left()) / area.width()))
+			item.y = min(1.0, max(0.0, (fixed.y() + side_y * height / 2 - area.top()) / area.height()))
+		self.update()
+
+	def mouseReleaseEvent(self, event) -> None:
+		if self.handle:
+			self.page.refresh_output()
+		else:
+			event.ignore()
+		self.handle = None
+
+	def paintEvent(self, event) -> None:
+		area = self.preview.image_rect()
+		if not self.page.clips or area.isEmpty():
+			return
+		painter = QPainter(self)
+		painter.setClipRect(area)
+		job, seconds = self.page.output_moment()
+		editing = self.is_editing()
+		for item in self.page.items:
+			data = item.job(self.page.clips)
+			opacity = item_opacity(job, data, seconds)
+			if editing and item is self.page.item:
+				# faint when it does not show at this moment, so it can still be worked on
+				opacity = max(0.35, opacity)
+			if opacity > 0:
+				painter.setOpacity(opacity)
+				paint_item(painter, data, item_rect(data, area))
+		painter.setOpacity(1)
+		card = self.page.video_card
+		moment = card.clip.position / card.clip.fps
+		text = '\n'.join(text for start, end, text in card.clip.cues if start <= moment + 0.0005 < end)
+		if text:
+			look = self.page.edit_panel.subtitle_look()
+			paint_subtitle(painter, text, area, look.get('size'), look.get('place') if look.get('how') == 'picture' else 'bottom')
+		if editing and self.page.item:
+			painter.setClipping(False)
+			painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+			rect = item_rect(self.page.item.job(self.page.clips), area)
+			painter.setPen(QPen(themeColor(), 2))
+			painter.setBrush(Qt.BrushStyle.NoBrush)
+			painter.drawRect(rect)
+			painter.setBrush(QColor(255, 255, 255))
+			for corner in [ rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight() ]:
+				painter.drawEllipse(corner, 6, 6)
+
+
 class OptionLine(QWidget):
 	"""one option of the Save As card: its name, a control and a line under the name for a hint or why it is grayed out"""
 	changed = Signal()
@@ -620,6 +756,40 @@ class OptionLine(QWidget):
 		self.hint_label.setVisible(bool(reason or self.hint))
 
 
+class SliderLine(QWidget):
+	"""a name, a slider from -50 to 50 and its number"""
+	changed = Signal()
+
+	def __init__(self, name : str, parent : QWidget) -> None:
+		super().__init__(parent)
+		layout = QHBoxLayout(self)
+		layout.setContentsMargins(0, 0, 0, 0)
+		layout.addWidget(BodyLabel(name, self), 1)
+		self.slider = Slider(Qt.Orientation.Horizontal, self)
+		self.slider.setRange(-50, 50)
+		self.slider.setFixedWidth(130)
+		guard_wheel(self.slider)
+		self.slider.valueChanged.connect(self.on_moved)
+		layout.addWidget(self.slider)
+		self.number = CaptionLabel('0', self)
+		self.number.setFixedWidth(34)
+		self.number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+		layout.addWidget(self.number)
+
+	def value(self) -> int:
+		return self.slider.value()
+
+	def set_value(self, value : int) -> None:
+		self.slider.blockSignals(True)
+		self.slider.setValue(value)
+		self.slider.blockSignals(False)
+		self.number.setText('%+d' % value if value else '0')
+
+	def on_moved(self, value : int) -> None:
+		self.number.setText('%+d' % value if value else '0')
+		self.changed.emit()
+
+
 class VideoCard(SimpleCardWidget):
 	"""the picture, the clips, the timeline and the player buttons"""
 	trim_changed = Signal()
@@ -674,6 +844,7 @@ class VideoCard(SimpleCardWidget):
 		self.preview.clicked.connect(self.on_preview_clicked)
 		self.preview.installEventFilter(self)
 		self.crop_overlay = CropOverlay(self.preview)
+		self.draw_overlay = DrawOverlay(page, self.preview)
 		layout.addWidget(self.preview, 1)
 
 		self.clip_row = ClipRow(self)
@@ -696,7 +867,7 @@ class VideoCard(SimpleCardWidget):
 		row.setSpacing(6)
 		self.back_button = tool_button(FluentIcon.LEFT_ARROW, 'Previous frame (Left arrow)', self)
 		self.back_button.clicked.connect(lambda: self.step(-1))
-		self.play_button = tool_button(FluentIcon.PLAY_SOLID, 'Play what is kept (Space). Fades, music, steadying and cleaned up sound are only in the saved video', self)
+		self.play_button = tool_button(FluentIcon.PLAY_SOLID, 'Play what is kept (Space). Fades between clips, music, steadying, sharpening and cleaned up sound are only in the saved video', self)
 		self.play_button.clicked.connect(self.toggle_play)
 		self.next_button = tool_button(FluentIcon.RIGHT_ARROW, 'Next frame (Right arrow)', self)
 		self.next_button.clicked.connect(lambda: self.step(1))
@@ -745,6 +916,7 @@ class VideoCard(SimpleCardWidget):
 		# the card's own base class filters events too, before the preview is made
 		if event.type() == QEvent.Type.Resize and watched is getattr(self, 'preview', None):
 			self.crop_overlay.resize(self.preview.size())
+			self.draw_overlay.resize(self.preview.size())
 		return super().eventFilter(watched, event)
 
 	def resizeEvent(self, event) -> None:
@@ -854,6 +1026,13 @@ class VideoCard(SimpleCardWidget):
 		self.crop_overlay.setVisible(self.cropping)
 		self.crop_overlay.update()
 		self.show_frame()
+		self.refresh_drawn()
+
+	def refresh_drawn(self) -> None:
+		"""the texts, logos and subtitles, which have no place while the whole picture is shown to crop it"""
+		self.draw_overlay.resize(self.preview.size())
+		self.draw_overlay.setVisible(bool(self.clip) and not self.cropping and bool(self.page.items or self.clip.cues))
+		self.draw_overlay.update()
 
 	def seek(self, frame : int) -> None:
 		if not self.clip:
@@ -881,8 +1060,30 @@ class VideoCard(SimpleCardWidget):
 				if crop and not self.cropping:
 					x, y, width, height = crop
 					frame = frame[y:y + height, x:x + width].copy()
-				self.preview.set_pixmap(to_pixmap(frame))
+				self.preview.set_pixmap(self.on_canvas(to_pixmap(color_frame(frame, self.clip))))
 				self.crop_overlay.update()
+				self.draw_overlay.update()
+
+	def on_canvas(self, pixmap : QPixmap) -> QPixmap:
+		"""with something drawn on the video a clip of another shape is shown as it is saved, with its bars or its edges cut"""
+		job = self.page.job_clips()
+		if self.cropping or len(self.page.clips) < 2 or not is_drawn_on(job):
+			return pixmap
+		width, height = canvas_size(job)
+		shape = width / height
+		if abs(pixmap.width() / pixmap.height() - shape) < 0.01:
+			return pixmap
+		wider = pixmap.width() / pixmap.height() > shape
+		if job.get('join').get('fit') == 'fill':
+			part = QRectF(0, 0, pixmap.height() * shape if wider else pixmap.width(), pixmap.height() if wider else pixmap.width() / shape)
+			part.moveCenter(QPointF(pixmap.width() / 2, pixmap.height() / 2))
+			return pixmap.copy(part.toRect())
+		canvas = QPixmap(pixmap.width() if wider else round(pixmap.height() * shape), round(pixmap.width() / shape) if wider else pixmap.height())
+		canvas.fill(QColor(0, 0, 0))
+		painter = QPainter(canvas)
+		painter.drawPixmap((canvas.width() - pixmap.width()) // 2, (canvas.height() - pixmap.height()) // 2, pixmap)
+		painter.end()
+		return canvas
 
 	# playing, with Qt's own player that comes with StudioFF
 
@@ -963,6 +1164,7 @@ class VideoCard(SimpleCardWidget):
 	def set_position(self, frame : int) -> None:
 		self.clip.position = frame
 		self.timeline.update()
+		self.draw_overlay.update()
 		self.refresh_labels()
 
 	def play_time(self, frame : int) -> int:
@@ -1007,11 +1209,11 @@ class VideoCard(SimpleCardWidget):
 			return
 		image = frame.toImage()
 		if not image.isNull():
-			self.preview.set_pixmap(QPixmap.fromImage(self.edit_image(image)))
+			self.preview.set_pixmap(self.on_canvas(self.edit_image(image)))
 		self.set_position(min(max(self.part[0], index), self.part[1] - 1))
 
-	def edit_image(self, image : QImage) -> QImage:
-		"""the player's picture made smaller the quick way, the preview's smooth scaling is too slow for 4K, then turned and cropped"""
+	def edit_image(self, image : QImage) -> QPixmap:
+		"""the player's picture made smaller the quick way, the preview's smooth scaling is too slow for 4K, then turned, cropped and colored"""
 		edit = self.clip.edit
 		size = max(self.preview.width(), self.preview.height()) * self.devicePixelRatioF() * 1.5
 		if min(image.width(), image.height()) > size:
@@ -1023,7 +1225,11 @@ class VideoCard(SimpleCardWidget):
 		if edit.box and not self.cropping:
 			x, y, width, height = edit.box
 			image = image.copy(round(x * image.width()), round(y * image.height()), max(1, round(width * image.width())), max(1, round(height * image.height())))
-		return image
+		if color_values(self.clip.effects) != (0, 1, 1):
+			image = image.convertToFormat(QImage.Format.Format_BGR888)
+			frame = numpy.frombuffer(image.constBits(), numpy.uint8).reshape(image.height(), image.bytesPerLine())[:, :image.width() * 3].reshape(image.height(), image.width(), 3)
+			return to_pixmap(color_frame(frame, self.clip, (0.0722, 0.7152, 0.2126) if min(self.clip.width, self.clip.height) >= 720 else (0.114, 0.587, 0.299)))
+		return QPixmap.fromImage(image)
 
 	def on_media_status(self, status) -> None:
 		from PySide6.QtMultimedia import QMediaPlayer
@@ -1077,46 +1283,44 @@ class ButtonLine(QWidget):
 			layout.addWidget(button)
 
 
-class MusicLine(QWidget):
-	"""the music file, with a button to choose it and one to take it out"""
+class FileLine(QWidget):
+	"""a file with a button to choose it and one to take it out. accept looks at a chosen file and says whether it can be used"""
 	changed = Signal()
 
-	def __init__(self, page : 'EditorPage', parent : QWidget) -> None:
+	def __init__(self, page : 'EditorPage', parent : QWidget, name : str, tips : Tuple[str, str], title : str, extensions : List[str], folder_key : str, accept : Callable[[str], bool]) -> None:
 		super().__init__(parent)
 		self.page = page
 		self.path = ''
+		self.title, self.extensions, self.folder_key, self.accept = title, extensions, folder_key, accept
 		layout = QHBoxLayout(self)
 		layout.setContentsMargins(0, 0, 0, 0)
 		layout.setSpacing(6)
-		layout.addWidget(BodyLabel('Music', self))
+		layout.addWidget(BodyLabel(name, self))
 		self.file_label = CaptionLabel('', self)
 		self.file_label.setTextColor(*GRAY)
 		self.file_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 		self.file_label.setMinimumWidth(1)
 		self.file_label.installEventFilter(ToolTipFilter(self.file_label))
 		layout.addWidget(self.file_label, 1)
-		self.remove_button = tool_button(FluentIcon.CLOSE, 'No music, the file itself stays', self)
+		self.remove_button = tool_button(FluentIcon.CLOSE, tips[1], self)
 		self.remove_button.clicked.connect(lambda: self.set_path(''))
 		layout.addWidget(self.remove_button)
 		self.choose_button = PushButton('Choose', self)
-		self.choose_button.setToolTip('Choose a music file. It starts over until the video ends')
+		self.choose_button.setToolTip(tips[0])
 		self.choose_button.installEventFilter(ToolTipFilter(self.choose_button))
 		self.choose_button.clicked.connect(self.browse)
 		layout.addWidget(self.choose_button)
 		self.show_name()
 
 	def browse(self) -> None:
-		folder = os.path.dirname(self.path) or self.page.session.config.get('last_music_folder') or os.path.expanduser('~')
-		path, _ = QFileDialog.getOpenFileName(self, 'Choose music', folder, 'Music (%s);;All files (*)' % ' '.join('*' + ext for ext in sorted(AUDIO_EXTENSIONS)))
+		path = choose_file(self.page, self.title, self.extensions, self.folder_key)
 		if path:
-			self.use(os.path.normpath(path))
+			self.use(path)
 
 	def use(self, path : str) -> None:
-		if not probe_streams(path).get('audio'):
-			self.page.session.notify.emit('error', 'No sound in this file', '%s cannot be used as music.' % os.path.basename(path))
-			return
-		self.page.session.config.set('last_music_folder', os.path.dirname(path))
-		self.set_path(path)
+		if self.accept(path):
+			self.page.session.config.set(self.folder_key, os.path.dirname(path))
+			self.set_path(path)
 
 	def set_path(self, path : str) -> None:
 		if path != self.path:
@@ -1124,11 +1328,56 @@ class MusicLine(QWidget):
 			self.show_name()
 			self.changed.emit()
 
+	def show_path(self, path : str) -> None:
+		"""another clip's file, which is no change"""
+		self.path = path
+		self.show_name()
+
 	def show_name(self) -> None:
 		name = os.path.basename(self.path)
-		self.file_label.setText(self.file_label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 150))
+		self.file_label.setText(self.file_label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 110))
 		self.file_label.setToolTip(self.path)
 		self.remove_button.setEnabled(bool(self.path))
+
+
+def choose_file(page : 'EditorPage', title : str, extensions : List[str], folder_key : str) -> str:
+	folder = page.session.config.get(folder_key) or page.session.config.get('last_editor_folder') or os.path.expanduser('~')
+	path, _ = QFileDialog.getOpenFileName(page, title, folder, '%s (%s);;All files (*)' % (title.replace('Choose ', '').capitalize(), ' '.join('*' + ext for ext in extensions)))
+	return os.path.normpath(path) if path else ''
+
+
+class ItemRow(QWidget):
+	"""a text or a logo in the list: click it to work on it, X takes it out"""
+
+	def __init__(self, page : 'EditorPage', item : Item, parent : QWidget) -> None:
+		super().__init__(parent)
+		self.page = page
+		self.item = item
+		self.setFixedHeight(36)
+		self.setCursor(Qt.CursorShape.PointingHandCursor)
+		layout = QHBoxLayout(self)
+		layout.setContentsMargins(10, 0, 2, 0)
+		icon = IconWidget(FluentIcon.FONT if item.kind == 'text' else FluentIcon.PHOTO, self)
+		icon.setFixedSize(15, 15)
+		layout.addWidget(icon)
+		self.label = elastic(BodyLabel(item.name(), self))
+		layout.addWidget(self.label, 1)
+		self.remove_button = tool_button(FluentIcon.CLOSE, 'Take it off the video', self)
+		self.remove_button.clicked.connect(lambda: page.remove_item(item))
+		layout.addWidget(self.remove_button)
+
+	def mousePressEvent(self, event) -> None:
+		if event.button() == Qt.MouseButton.LeftButton:
+			self.page.pick_item(self.item)
+
+	def paintEvent(self, event) -> None:
+		painter = QPainter(self)
+		painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+		tone = 255 if isDarkTheme() else 0
+		chosen = self.item is self.page.item
+		painter.setPen(QPen(themeColor(), 1.6) if chosen else QPen(QColor(tone, tone, tone, 30), 1))
+		painter.setBrush(QColor(tone, tone, tone, 22 if chosen else 8))
+		painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
 
 
 class EditPanel(QWidget):
@@ -1143,9 +1392,10 @@ class EditPanel(QWidget):
 		self.page = page
 		stored = page.session.config.get('editor_edit') or {}
 		layout = QVBoxLayout(self)
-		layout.setContentsMargins(0, 0, 0, 0)
+		# room for the scroll bar beside the groups
+		layout.setContentsMargins(0, 0, 12, 0)
 		layout.setSpacing(10)
-		self.all_line = OptionLine('Apply to All Clips', self, hint = 'Crop, speed, steady and clip volume')
+		self.all_line = OptionLine('Apply to All Clips', self, hint = 'Crop, speed, steady, picture and clip volume')
 		self.all_line.changed.connect(lambda: self.change(lambda clip: None))
 		layout.addWidget(self.all_line)
 		self.join_card = CollapsibleCard('Join', '', FluentIcon.LINK, stored.get('join_open') is not False, self)
@@ -1178,6 +1428,7 @@ class EditPanel(QWidget):
 
 		self.speed_card = CollapsibleCard('Speed', '', FluentIcon.SPEED_HIGH, bool(stored.get('speed_open')), self)
 		self.steady_card = CollapsibleCard('Steady', '', FluentIcon.MOVE, bool(stored.get('steady_open')), self)
+		self.picture_card = CollapsibleCard('Picture', '', FluentIcon.BRIGHTNESS, bool(stored.get('picture_open')), self)
 		self.sound_card = CollapsibleCard('Sound', '', FluentIcon.VOLUME, bool(stored.get('sound_open')), self)
 		# what belongs to one clip, by its name in EFFECTS
 		self.effect_lines =\
@@ -1187,6 +1438,12 @@ class EditPanel(QWidget):
 			'pitch': OptionLine('Keep Voice Pitch', self.speed_card),
 			'steady': OptionLine('Steady a Shaky Video', self.steady_card, [ ('off', 'Off'), ('light', 'Light'), ('medium', 'Medium'), ('strong', 'Strong') ], 'Shows in the saved video'),
 			'edges': OptionLine('Edges', self.steady_card, [ ('zoom', 'Zoom in a little'), ('black', 'Black edges') ]),
+			'brightness': SliderLine('Brightness', self.picture_card),
+			'contrast': SliderLine('Contrast', self.picture_card),
+			'color': SliderLine('Color', self.picture_card),
+			'sharpen': OptionLine('Sharpen', self.picture_card, [ ('off', 'Off'), ('light', 'Light'), ('strong', 'Strong') ], 'Shows in the saved video'),
+			'grain': OptionLine('Reduce Grain', self.picture_card, [ ('off', 'Off'), ('light', 'Light'), ('strong', 'Strong') ], 'For dark, speckled video'),
+			'stripes': OptionLine('Remove Stripes', self.picture_card, hint = 'For old camcorder and TV video'),
 			'volume': OptionLine('Clip Volume', self.sound_card, [ (0.0, 'Mute'), (0.25, '25%'), (0.5, '50%'), (0.75, '75%'), (1.0, '100%'), (1.5, '150%'), (2.0, '200%') ])
 		}
 		# what belongs to the sound of the whole video, by its name in SOUND. not kept for the next video, which would sound different unasked
@@ -1198,7 +1455,7 @@ class EditPanel(QWidget):
 			'keep': OptionLine('Video Sound', self.sound_card, [ (True, 'Keep, music under it'), (False, 'Replace with music') ]),
 			'music_volume': OptionLine('Music Volume', self.sound_card, [ (0.1, '10%'), (0.25, '25%'), (0.5, '50%'), (0.75, '75%'), (1.0, '100%') ])
 		}
-		self.music_line = MusicLine(page, self.sound_card)
+		self.music_line = FileLine(page, self.sound_card, 'Music', ('Choose a music file. It starts over until the video ends', 'No music, the file itself stays'), 'Choose music', sorted(AUDIO_EXTENSIONS), 'last_music_folder', self.accept_music)
 		self.music_line.changed.connect(self.on_sound_changed)
 		for name, line in self.effect_lines.items():
 			line.set_value(EFFECTS[name])
@@ -1207,21 +1464,174 @@ class EditPanel(QWidget):
 			line.set_value(SOUND[name])
 			line.changed.connect(self.on_sound_changed)
 		effects, sounds = self.effect_lines, self.sound_lines
-		for card, lines in [ (self.speed_card, [ effects['speed'], effects['smooth'], effects['pitch'] ]), (self.steady_card, [ effects['steady'], effects['edges'] ]), (self.sound_card, [ effects['volume'], sounds['noise'], sounds['even'], sounds['fade'], self.music_line, sounds['keep'], sounds['music_volume'] ]) ]:
+		self.look_button = PushButton(FluentIcon.CANCEL, 'Reset', self.picture_card)
+		self.look_button.clicked.connect(lambda: self.change(lambda clip: clip.effects.update({ name: EFFECTS[name] for name in PICTURE })))
+		for card, lines in [ (self.speed_card, [ effects['speed'], effects['smooth'], effects['pitch'] ]), (self.steady_card, [ effects['steady'], effects['edges'] ]), (self.picture_card, [ effects[name] for name in PICTURE ] + [ self.look_button ]), (self.sound_card, [ effects['volume'], sounds['noise'], sounds['even'], sounds['fade'], self.music_line, sounds['keep'], sounds['music_volume'] ]) ]:
 			card.body_layout.setSpacing(10)
 			for line in lines:
 				if isinstance(line, OptionLine) and not line.is_switch:
 					line.control.setFixedWidth(170)
 				card.add_widget(line)
 			layout.addWidget(card)
+		self.create_text_card(bool(stored.get('text_open')))
+		self.create_subtitle_card(bool(stored.get('subtitles_open')), stored)
+		layout.addWidget(self.text_card)
+		layout.addWidget(self.subtitle_card)
 		layout.addStretch(1)
-		for card in [ self.join_card, self.crop_card, self.speed_card, self.steady_card, self.sound_card ]:
+		self.cards = { 'join_open': self.join_card, 'crop_open': self.crop_card, 'speed_open': self.speed_card, 'steady_open': self.steady_card, 'picture_open': self.picture_card, 'sound_open': self.sound_card, 'text_open': self.text_card, 'subtitles_open': self.subtitle_card }
+		for card in self.cards.values():
 			card.toggled.connect(self.store)
+		self.text_card.toggled.connect(lambda _: self.page.video_card.refresh_drawn())
 		self.crop_card.toggled.connect(lambda _: self.page.video_card.refresh_crop())
+
+	def create_text_card(self, opened : bool) -> None:
+		self.text_card = CollapsibleCard('Text & Logo', '', FluentIcon.FONT, opened, self)
+		self.text_card.body_layout.setSpacing(10)
+		self.item_list = QWidget(self.text_card)
+		self.item_layout = QVBoxLayout(self.item_list)
+		self.item_layout.setContentsMargins(0, 0, 0, 0)
+		self.item_layout.setSpacing(8)
+		self.item_rows : List[ItemRow] = []
+		self.text_card.add_widget(self.item_list)
+		row = QWidget(self.text_card)
+		row_layout = QHBoxLayout(row)
+		row_layout.setContentsMargins(0, 0, 0, 0)
+		row_layout.setSpacing(8)
+		self.add_text_button = PushButton(FluentIcon.ADD, 'Add Text', row)
+		self.add_text_button.clicked.connect(lambda: self.page.add_item(Item('text', 'Your text')))
+		self.add_logo_button = PushButton(FluentIcon.ADD, 'Add Logo', row)
+		self.add_logo_button.clicked.connect(self.browse_logo)
+		for button in [ self.add_text_button, self.add_logo_button ]:
+			row_layout.addWidget(button, 1)
+		self.text_card.add_widget(row)
+		# what belongs to the picked one, hidden while there is none
+		self.item_options = QWidget(self.text_card)
+		options = QVBoxLayout(self.item_options)
+		options.setContentsMargins(0, 0, 0, 0)
+		options.setSpacing(10)
+		self.text_edit = LineEdit(self.item_options)
+		self.text_edit.setPlaceholderText('Type the text')
+		self.text_edit.textEdited.connect(lambda text: self.change_item(text = text))
+		options.addWidget(self.text_edit)
+		self.item_lines =\
+		{
+			'color': OptionLine('Color', self.item_options, [ (name, name.capitalize()) for name in COLORS ]),
+			'back': OptionLine('Behind It', self.item_options, [ ('shadow', 'Shadow'), ('box', 'Dark box'), ('none', 'Nothing') ]),
+			'shows': OptionLine('Shows', self.item_options, [ ('whole', 'Whole video'), ('clip', 'This clip'), ('first', 'First 5 s'), ('last', 'Last 5 s') ])
+		}
+		for name, line in self.item_lines.items():
+			line.control.setFixedWidth(170)
+			line.changed.connect(lambda name = name: self.change_item(**{ name: self.item_lines[name].value() }))
+			options.addWidget(line)
+		self.text_card.add_widget(self.item_options)
+
+	def create_subtitle_card(self, opened : bool, stored : Dict[str, Any]) -> None:
+		self.subtitle_card = CollapsibleCard('Subtitles', '', FluentIcon.CHAT, opened, self)
+		self.subtitle_card.body_layout.setSpacing(10)
+		self.found_cues : List[Tuple[float, float, str]] = []
+		self.subtitle_line = FileLine(self.page, self.subtitle_card, 'File for This Clip', ('Choose a subtitle file made for this clip, its times follow your cuts', 'No subtitles, the file itself stays'), 'Choose subtitles', list(SUBTITLE_FORMATS), 'last_subtitle_folder', self.accept_subtitles)
+		self.subtitle_line.changed.connect(self.on_subtitles_chosen)
+		self.subtitle_card.add_widget(self.subtitle_line)
+		self.subtitle_lines =\
+		{
+			'how': OptionLine('How', self.subtitle_card, [ ('picture', 'Part of the picture'), ('track', 'Can be turned off') ], 'Follows your cuts'),
+			'size': OptionLine('Size', self.subtitle_card, [ ('small', 'Small'), ('medium', 'Medium'), ('large', 'Large') ]),
+			'place': OptionLine('Place', self.subtitle_card, [ ('bottom', 'Bottom'), ('top', 'Top') ])
+		}
+		for name, line in self.subtitle_lines.items():
+			line.control.setFixedWidth(170)
+			line.set_value(stored.get('subtitle_' + name, SUBTITLES[name]))
+			line.changed.connect(self.on_subtitle_look)
+			self.subtitle_card.add_widget(line)
+
+	def accept_music(self, path : str) -> bool:
+		if probe_streams(path).get('audio'):
+			return True
+		self.page.session.notify.emit('error', 'No sound in this file', '%s cannot be used as music.' % os.path.basename(path))
+		return False
+
+	def accept_subtitles(self, path : str) -> bool:
+		self.found_cues = read_subtitles(path)
+		if not self.found_cues:
+			self.page.session.notify.emit('error', 'No subtitles in this file', '%s holds no lines that can be read.' % os.path.basename(path))
+		return bool(self.found_cues)
+
+	def on_subtitles_chosen(self) -> None:
+		clip = self.page.video_card.clip
+		if clip:
+			clip.subtitles = self.subtitle_line.path
+			clip.cues = self.found_cues if clip.subtitles else []
+			self.refresh()
+			self.picture_changed.emit()
+
+	def subtitle_look(self) -> Dict[str, Any]:
+		return { name: line.value() for name, line in self.subtitle_lines.items() }
+
+	def on_subtitle_look(self) -> None:
+		self.store()
+		self.refresh()
+		self.picture_changed.emit()
+
+	def browse_logo(self) -> None:
+		path = choose_file(self.page, 'Choose a logo', LOGO_EXTENSIONS, 'last_logo_folder')
+		if path:
+			self.add_logo(path)
+
+	def add_logo(self, path : str) -> None:
+		item = Item('logo', path = path)
+		if not item.image:
+			self.page.session.notify.emit('error', 'Not a picture', '%s cannot be used as a logo.' % os.path.basename(path))
+			return
+		self.page.session.config.set('last_logo_folder', os.path.dirname(path))
+		self.page.add_item(item)
+
+	def change_item(self, **changes) -> None:
+		item = self.page.item
+		if item:
+			for name, value in changes.items():
+				setattr(item, name, value)
+			if 'shows' in changes:
+				item.clip = self.page.video_card.clip
+			self.refresh_items()
+			self.page.video_card.refresh_drawn()
+			self.page.refresh_output()
+
+	def refresh_items(self) -> None:
+		"""the list, and what can be set for the picked one"""
+		items, item = self.page.items, self.page.item
+		if [ row.item for row in self.item_rows ] != items:
+			for row in self.item_rows:
+				self.item_layout.removeWidget(row)
+				row.hide()
+				row.deleteLater()
+			self.item_rows = [ ItemRow(self.page, one, self.item_list) for one in items ]
+			for row in self.item_rows:
+				self.item_layout.addWidget(row)
+		for row in self.item_rows:
+			row.label.setText(row.item.name())
+			row.update()
+		self.item_list.setVisible(bool(items))
+		self.item_options.setVisible(item is not None)
+		self.text_card.set_subtitle('(%d) %s' % (len(items), 'item' if len(items) == 1 else 'items') if items else '')
+		if not item:
+			return
+		is_text = item.kind == 'text'
+		self.text_edit.setEnabled(is_text)
+		if self.text_edit.text() != (item.text if is_text else item.name()):
+			self.text_edit.setText(item.text if is_text else item.name())
+		for name, line in self.item_lines.items():
+			line.set_value(getattr(item, name))
+		for name in [ 'color', 'back' ]:
+			self.item_lines[name].lock('' if is_text else 'Only for text')
+		clips = self.page.clips
+		clip_name = 'This clip' if len(clips) < 2 or item.shows != 'clip' or item.clip not in clips or item.clip is self.page.video_card.clip else 'Clip (%d)' % (clips.index(item.clip) + 1)
+		self.item_lines['shows'].fill([ ('whole', 'Whole video'), ('clip', clip_name), ('first', 'First 5 s'), ('last', 'Last 5 s') ])
 
 	def store(self, *_) -> None:
 		stored = { name: line.wanted for name, line in self.lines.items() }
-		self.page.session.config.set('editor_edit', dict(stored, join_open = not self.join_card.body.isHidden(), crop_open = self.is_crop_open(), speed_open = not self.speed_card.body.isHidden(), steady_open = not self.steady_card.body.isHidden(), sound_open = not self.sound_card.body.isHidden()))
+		stored.update({ 'subtitle_' + name: line.wanted for name, line in self.subtitle_lines.items() })
+		stored.update({ name: not card.body.isHidden() for name, card in self.cards.items() })
+		self.page.session.config.set('editor_edit', stored)
 
 	def is_crop_open(self) -> bool:
 		return not self.crop_card.body.isHidden()
@@ -1238,10 +1648,11 @@ class EditPanel(QWidget):
 		self.join_changed.emit()
 
 	def start_over(self) -> None:
-		"""the sound choices belong to the videos that were on the page"""
+		"""the sound choices, texts and logos belong to the videos that were on the page"""
 		for name, line in self.sound_lines.items():
 			line.set_value(SOUND[name])
 		self.music_line.set_path('')
+		self.page.items, self.page.item = [], None
 
 	def on_join_changed(self) -> None:
 		self.store()
@@ -1301,7 +1712,7 @@ class EditPanel(QWidget):
 		self.crop_card.set_subtitle('  ·  '.join(notes))
 
 		effects, lines = clip.effects if clip else EFFECTS, self.effect_lines
-		for card in [ self.speed_card, self.steady_card, self.sound_card ]:
+		for card in [ self.speed_card, self.steady_card, self.picture_card, self.sound_card, self.text_card, self.subtitle_card ]:
 			card.setEnabled(clip is not None)
 		for name, line in lines.items():
 			line.set_value(effects.get(name))
@@ -1326,6 +1737,23 @@ class EditPanel(QWidget):
 		notes += [ 'evened out' ] if self.sound_lines['even'].value() and not no_sound else []
 		self.sound_card.set_subtitle('  ·  '.join(notes))
 		self.page.video_card.follow_effects()
+
+		self.look_button.setEnabled(any(effects.get(name) != EFFECTS[name] for name in PICTURE))
+		notes = [ 'brighter' if effects.get('brightness') > 0 else 'darker' ] if effects.get('brightness') else []
+		notes += [ 'contrast' ] if effects.get('contrast') else []
+		notes += [ 'color' ] if effects.get('color') else []
+		notes += [ 'sharper' ] if effects.get('sharpen') != 'off' else []
+		notes += [ 'less grain' ] if effects.get('grain') != 'off' else []
+		notes += [ 'no stripes' ] if effects.get('stripes') else []
+		self.picture_card.set_subtitle('  ·  '.join(notes) if len(notes) < 3 else '(%d) changes' % len(notes))
+		self.refresh_items()
+		self.subtitle_line.show_path(clip.subtitles if clip else '')
+		self.subtitle_card.set_subtitle(self.subtitle_line.file_label.text())
+		without = '' if any(other.cues for other in clips) else 'Choose a file first'
+		self.subtitle_lines['how'].lock(without)
+		track = 'The video player decides' if self.subtitle_lines['how'].value() == 'track' else ''
+		self.subtitle_lines['size'].lock(without or track)
+		self.subtitle_lines['place'].lock(without or track)
 
 
 class SavePanel(QWidget):
@@ -1436,7 +1864,7 @@ class SavePanel(QWidget):
 		silent = bool(job.get('clips')) and not has_sound(job)
 		reason = ''
 		if job.get('clips') and not can_copy(job):
-			reason = 'Only for one clip' if len(job.get('clips')) > 1 else 'Only for one part, nothing cut out' if len(job.get('clips')[0].get('parts')) > 1 else 'A GIF has to be converted' if job.get('clips')[0].get('path').lower().endswith('.gif') else 'Not with a crop or a turn' if is_edited(job.get('clips')[0]) else 'Not with a change to speed, steadying or sound'
+			reason = 'Only for one clip' if len(job.get('clips')) > 1 else 'Only for one part, nothing cut out' if len(job.get('clips')[0].get('parts')) > 1 else 'A GIF has to be converted' if job.get('clips')[0].get('path').lower().endswith('.gif') else 'Not with a crop or a turn' if is_edited(job.get('clips')[0]) else 'Not with a change to picture, speed or sound'
 		video['copy'].lock(reason)
 		copying = video['copy'].value() and not reason
 		for name in [ 'format', 'quality', 'size', 'fps' ]:
@@ -1457,6 +1885,9 @@ class EditorPage(QWidget):
 		self.session = session
 		self.clips : List[Clip] = []
 		self.scans : List[VideoScan] = []
+		# the texts and logos on the video, and the one that is worked on
+		self.items : List[Item] = []
+		self.item : Optional[Item] = None
 		# the size and frame rate the Save As choices were last filled for
 		self.offered : tuple = ()
 		self.exporter = Exporter(self)
@@ -1521,6 +1952,46 @@ class EditorPage(QWidget):
 		self.session.config.set('editor_tab', tab)
 		self.side_pages.setCurrentIndex([ 'edit', 'save' ].index(tab))
 		self.video_card.refresh_crop()
+
+	def is_placing(self) -> bool:
+		return self.tab == 'edit' and not self.edit_panel.text_card.body.isHidden()
+
+	def output_moment(self) -> Tuple[Dict[str, Any], float]:
+		"""the clips and joins, and where the playhead is in the whole video, in seconds"""
+		job = { 'clips': [ clip.job() for clip in self.clips ], 'join': self.edit_panel.join() if len(self.clips) > 1 else {} }
+		clip = self.video_card.clip
+		return job, output_time(job, self.clips.index(clip), clip.position) if clip in self.clips else 0.0
+
+	def add_item(self, item : Item) -> None:
+		if not self.clips:
+			return
+		area = QRectF(0, 0, *canvas_size(self.job_clips()))
+		if item.kind == 'logo':
+			# the lower right corner, with the same room on both sides
+			rect = item_rect(item.job(self.clips), area)
+			room = min(area.width(), area.height()) * 0.03
+			item.x, item.y = 1 - (rect.width() / 2 + room) / area.width(), 1 - (rect.height() / 2 + room) / area.height()
+		else:
+			# below the texts that are there
+			item.y = min(0.85, 0.15 + 0.15 * len([ other for other in self.items if other.kind == 'text' ]))
+		item.clip = self.video_card.clip
+		self.items.append(item)
+		self.pick_item(item)
+		self.on_picture_changed()
+		if item.kind == 'text':
+			self.edit_panel.text_edit.setFocus()
+			self.edit_panel.text_edit.selectAll()
+
+	def pick_item(self, item : Optional[Item]) -> None:
+		self.item = item
+		self.edit_panel.refresh_items()
+		self.video_card.refresh_drawn()
+
+	def remove_item(self, item : Item) -> None:
+		self.items.remove(item)
+		if item is self.item:
+			self.item = self.items[-1] if self.items else None
+		self.on_picture_changed()
 
 	def is_cropping(self) -> bool:
 		return self.tab == 'edit' and self.edit_panel.is_crop_open()
@@ -1687,7 +2158,7 @@ class EditorPage(QWidget):
 		self.refresh_all()
 
 	def job_clips(self) -> Dict[str, Any]:
-		return { 'clips': [ clip.job() for clip in self.clips ], 'join': self.edit_panel.join() if len(self.clips) > 1 else {}, 'mix': self.edit_panel.mix() }
+		return { 'clips': [ clip.job() for clip in self.clips ], 'join': self.edit_panel.join() if len(self.clips) > 1 else {}, 'mix': self.edit_panel.mix(), 'items': [ item.job(self.clips) for item in self.items if item.kind == 'logo' or item.text.strip() ], 'subtitles': self.edit_panel.subtitle_look() }
 
 	def refresh_all(self) -> None:
 		"""everything that follows from the clips, their cuts and their pictures"""

@@ -677,6 +677,42 @@ class VideoExportTest(unittest.TestCase):
 			self.assertLess(self.loudness(after[48000:86400]) / self.loudness(before[48000:86400]), share)
 			self.assertGreater(self.loudness(after[120000:]) / self.loudness(before[120000:]), 0.8)
 
+	def test_drawn_on(self) -> None:
+		from PySide6.QtGui import QGuiApplication
+		from ffstudio.video_text import Item, parse_srt
+
+		app = QGuiApplication.instance() or QGuiApplication([ '-platform', 'offscreen' ])
+		self.assertIsNotNone(app)
+		cues = parse_srt('1\n00:00:00,500 --> 00:00:01,500\n<b>Hi</b> there\n\n2\n00:00:09,000 --> 00:00:08,000\nwrong\n')
+		self.assertEqual(cues, [ (0.5, 1.5, 'Hi there') ])
+		# ten frames a second: a part cut out of the subtitle, then twice as fast
+		clip = dict(path = self.source, frames = 60, fps = 10.0)
+		job = { 'clips': [ self.clip((0, 8), (12, 60), **clip, cues = cues) ] }
+		self.assertEqual([ [ round(value, 3) for value in cue[:2] ] for cue in video_export.timeline_cues(job) ], [ [ 0.5, 1.1 ] ])
+		job.get('clips')[0]['speed'] = 2.0
+		self.assertEqual([ [ round(value, 3) for value in cue[:2] ] for cue in video_export.timeline_cues(job) ], [ [ 0.25, 0.55 ] ])
+		# a text at the end of 6 seconds comes softly, one for the whole video is there at once
+		item = Item('text', 'Hello')
+		job = { 'clips': [ self.clip((0, 60), **clip), self.clip((0, 20), **clip) ] }
+		self.assertEqual(video_export.item_opacity(job, item.job([]), 0), 1)
+		item.shows = 'last'
+		self.assertEqual(video_export.item_span(job, item.job([])), (3.0, 8.0))
+		self.assertAlmostEqual(video_export.item_opacity(job, item.job([]), 3.15), 0.5)
+		self.assertEqual(video_export.item_opacity(job, item.job([]), 2.9), 0)
+		self.assertAlmostEqual(video_export.output_time(job, 1, 10), 7.0)
+		# saved: no longer than before, white where the text is and nothing where it is not
+		self.read_levels()
+		item.back, item.size, item.x, item.y = 'none', 0.8, 0.5, 0.5
+		item.shows = 'whole'
+		job = { 'kind': 'video', 'options': { 'format': 'mp4', 'quality': 'high', 'size': None, 'fps': None, 'sound': True, 'copy': False }, 'clips': [ self.clip((0, 30)) ], 'items': [ item.job([]) ] }
+		video_export.write_files(job, self.folder)
+		reader = cv2.VideoCapture(self.run_job(job, 'text.mp4'))
+		self.assertEqual(reader.get(cv2.CAP_PROP_FRAME_COUNT), 30)
+		picture = reader.read()[1]
+		reader.release()
+		self.assertGreater(picture[14:34].max(), 220)
+		self.assertLess(picture[:4].max(), 120)
+
 	def test_steady(self) -> None:
 		# a window that shakes over a still picture
 		random = numpy.random.RandomState(1)

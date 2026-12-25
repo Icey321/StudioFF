@@ -125,6 +125,8 @@ DEFAULT_CONFIG : Dict[str, Any] =\
 	'editor_edit': {},
 	'editor_tab': 'edit',
 	'last_music_folder': '',
+	'last_logo_folder': '',
+	'last_subtitle_folder': '',
 	'editor_output_dir': '',
 	'editor_muted': False,
 	'last_editor_folder': ''

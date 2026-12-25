@@ -76,14 +76,26 @@ def has_zscale() -> bool:
 #   kind: video, animation, images or audio, options: that tab's choices
 #   clips: per clip its path, size, fps, frames, audio, hdr, the kept parts as (start, end) frames, and rotate, flip_h, flip_v and
 #     crop (x, y, width, height) from PictureEdit.job
-#     and what EFFECTS holds: speed, smooth (new frames in slow motion), pitch (kept or not), steady, edges and volume
+#     and what EFFECTS holds: speed, smooth (new frames in slow motion), pitch (kept or not), steady, edges, volume and the
+#       changes to the picture. cues are its subtitles as (start, end, text) in seconds of the file
+#   items: the texts and logos, see Item.job in video_text. subtitles: what SUBTITLES holds
 #   mix: what SOUND holds, for the sound of the whole video
 #   join: style ('cut', 'fade' or 'black'), seconds and fit ('bars' or 'fill'), only used with several clips
 #   current: (clip number, frame), for a single picture
 
 
 # what a clip has when nothing is changed, a job may leave these out
-EFFECTS = { 'speed': 1.0, 'smooth': False, 'pitch': True, 'steady': 'off', 'edges': 'zoom', 'volume': 1.0 }
+EFFECTS = { 'speed': 1.0, 'smooth': False, 'pitch': True, 'steady': 'off', 'edges': 'zoom', 'volume': 1.0, 'brightness': 0, 'contrast': 0, 'color': 0, 'sharpen': 'off', 'grain': 'off', 'stripes': False }
+# what of these changes the picture, colors go from -50 to 50
+PICTURE = [ 'brightness', 'contrast', 'color', 'sharpen', 'grain', 'stripes' ]
+SHARPEN = { 'light': 'unsharp=5:5:0.6:5:5:0', 'strong': 'unsharp=5:5:1.2:5:5:0' }
+GRAIN = { 'light': 'hqdn3d=3', 'strong': 'hqdn3d=8' }
+SUBTITLES = { 'how': 'picture', 'size': 'medium', 'place': 'bottom' }
+# the subtitle track each kind of video file can hold, avi holds none
+SUBTITLE_CODECS = { '.mp4': 'mov_text', '.mov': 'mov_text', '.mkv': 'srt', '.webm': 'webvtt' }
+# how softly a text or a logo comes and goes, in seconds
+ITEM_FADE = 0.3
+ITEM_SECONDS = 5.0
 SOUND = { 'noise': 'off', 'even': False, 'fade': 0.0, 'music': '', 'keep': True, 'music_volume': 0.25 }
 # seconds of camera movement that are evened out
 STEADY = { 'light': 0.3, 'medium': 0.6, 'strong': 1.5 }
@@ -122,6 +134,69 @@ def total_seconds(job : Dict[str, Any]) -> float:
 	return sum(clip_seconds(clip) for clip in job.get('clips')) - fade_seconds(job) * (len(job.get('clips')) - 1)
 
 
+def clip_start(job : Dict[str, Any], number : int) -> float:
+	"""where a clip begins in the whole video, a fade starts it before the one in front is over"""
+	return sum(clip_seconds(clip) for clip in job.get('clips')[:number]) - fade_seconds(job) * number
+
+
+def output_time(job : Dict[str, Any], number : int, frame : int) -> float:
+	"""where a clip's frame is in the whole video. one that is cut out counts as the next kept one"""
+	clip = job.get('clips')[number]
+	before = sum(min(max(0, frame - start), end - start) for start, end in clip.get('parts'))
+	return clip_start(job, number) + min(before / clip.get('fps') / effect(clip, 'speed'), clip_seconds(clip))
+
+
+def item_span(job : Dict[str, Any], item : Dict[str, Any]) -> tuple:
+	"""when a text or a logo shows, in seconds of the whole video"""
+	total = total_seconds(job)
+	if item.get('shows') == 'clip':
+		start = clip_start(job, item.get('clip'))
+		return start, min(total, start + clip_seconds(job.get('clips')[item.get('clip')]))
+	return { 'first': (0.0, min(ITEM_SECONDS, total)), 'last': (max(0.0, total - ITEM_SECONDS), total) }.get(item.get('shows'), (0.0, total))
+
+
+def item_opacity(job : Dict[str, Any], item : Dict[str, Any], seconds : float) -> float:
+	"""how much of it shows at a moment. one that is there the whole time does not fade"""
+	start, end = item_span(job, item)
+	if start <= 0 and end >= total_seconds(job):
+		return 1.0
+	fade = min(ITEM_FADE, (end - start) / 2)
+	return min(1.0, max(0.0, min(seconds - start, end - seconds) / fade))
+
+
+def timeline_cues(job : Dict[str, Any]) -> List[tuple]:
+	"""the subtitles of all clips where they are in the whole video, without what is cut out"""
+	cues = []
+	for number, clip in enumerate(job.get('clips')):
+		place = clip_start(job, number)
+		for start, end in clip.get('parts'):
+			first, last = start / clip.get('fps'), end / clip.get('fps')
+			speed = effect(clip, 'speed')
+			for cue_start, cue_end, text in clip.get('cues') or []:
+				if cue_start < last and cue_end > first:
+					begin, finish = place + (max(cue_start, first) - first) / speed, place + (min(cue_end, last) - first) / speed
+					# one that goes on over a cut stays one
+					if cues and cues[-1][2] == text and abs(cues[-1][1] - begin) < 0.002:
+						cues[-1] = (cues[-1][0], finish, text)
+					else:
+						cues.append((begin, finish, text))
+			place += (last - first) / speed
+	return cues
+
+
+def has_cues(job : Dict[str, Any]) -> bool:
+	return any(clip.get('cues') for clip in job.get('clips'))
+
+
+def has_track(job : Dict[str, Any]) -> bool:
+	"""whether the subtitles go into the file as a track to turn on and off. what cannot hold one gets them in the picture"""
+	return (job.get('subtitles') or {}).get('how') == 'track' and job.get('kind') == 'video' and output_extension(job) in SUBTITLE_CODECS and bool(timeline_cues(job))
+
+
+def is_drawn_on(job : Dict[str, Any]) -> bool:
+	return bool(job.get('items')) or has_cues(job)
+
+
 def is_single(job : Dict[str, Any]) -> bool:
 	"""one part of one clip, which needs nothing put together"""
 	return len(job.get('clips')) == 1 and len(job.get('clips')[0].get('parts')) == 1
@@ -147,7 +222,7 @@ def is_direct(job : Dict[str, Any], sound : bool) -> bool:
 def can_copy(job : Dict[str, Any]) -> bool:
 	"""whether Trim Only can make it: one part of a video where nothing else is changed"""
 	clip = job.get('clips')[0]
-	return is_direct(job, True) and not is_edited(clip) and effect(clip, 'steady') == 'off' and os.path.splitext(clip.get('path'))[1].lower() != '.gif'
+	return is_direct(job, True) and not is_edited(clip) and effect(clip, 'steady') == 'off' and not is_drawn_on(job) and all(effect(clip, name) == EFFECTS[name] for name in PICTURE) and os.path.splitext(clip.get('path'))[1].lower() != '.gif'
 
 
 def input_args(clip : Dict[str, Any], part : tuple) -> List[str]:
@@ -199,9 +274,30 @@ def edited_size(clip : Dict[str, Any]) -> tuple:
 	return (height, width) if clip.get('rotate') in [ 90, 270 ] else (width, height)
 
 
+def canvas_size(job : Dict[str, Any]) -> tuple:
+	"""the size of the whole picture before it is made smaller, the first clip's"""
+	return job.get('canvas') or edited_size(job.get('clips')[0])
+
+
+def output_size(job : Dict[str, Any]) -> tuple:
+	"""the size of the picture in the saved file"""
+	options, (width, height) = job.get('options'), canvas_size(job)
+	if job.get('kind') == 'animation':
+		wanted = min(options.get('width') or width, width)
+		return wanted, max(1, round(height * wanted / width))
+	return scaled_size(width, height, options.get('size')) if job.get('kind') == 'video' or options.get('size') else (width, height)
+
+
+def color_values(clip : Dict[str, Any]) -> tuple:
+	"""ffmpeg's brightness, contrast and saturation for the sliders"""
+	return effect(clip, 'brightness') / 200, 1 + effect(clip, 'contrast') / 100, 1 + effect(clip, 'color') / 50
+
+
 def picture_filters(clip : Dict[str, Any], index : int = 0) -> List[str]:
-	"""the colors, then steadied, turned, flipped and cropped. index is the input's number"""
+	"""hdr colors, stripes and grain, then steadied, turned, flipped and cropped, at last the look. index is the input's number"""
 	filters = [ TONEMAP ] if clip.get('hdr') else []
+	filters += [ 'bwdif=mode=send_frame:deint=all' ] if effect(clip, 'stripes') else []
+	filters += [ GRAIN[effect(clip, 'grain')] ] if effect(clip, 'grain') != 'off' else []
 	if effect(clip, 'steady') != 'off':
 		smoothing = max(1, round(STEADY[effect(clip, 'steady')] * clip.get('fps')))
 		filters.append('vidstabtransform=input=%s:smoothing=%d:interpol=bicubic:%s' % (steady_file(index), smoothing, 'crop=black:optzoom=0' if effect(clip, 'edges') == 'black' else 'optzoom=1'))
@@ -211,6 +307,9 @@ def picture_filters(clip : Dict[str, Any], index : int = 0) -> List[str]:
 	if clip.get('crop'):
 		x, y, width, height = clip.get('crop')
 		filters.append('crop=%d:%d:%d:%d' % (width, height, x, y))
+	if color_values(clip) != (0, 1, 1):
+		filters.append('eq=brightness=%.4f:contrast=%.4f:saturation=%.4f' % color_values(clip))
+	filters += [ SHARPEN[effect(clip, 'sharpen')] ] if effect(clip, 'sharpen') != 'off' else []
 	return filters
 
 
@@ -299,8 +398,9 @@ def build_graph(job : Dict[str, Any], size : tuple, fps : Optional[float], sound
 	of the clips, and the filters"""
 	clips, join = job.get('clips'), job.get('join') or {}
 	if is_direct(job, sound):
-		filters = ([ 'fps=%s' % rate_text(fps) ] if fps else []) + picture_filters(clips[0]) + fit_filters(clips[0], size, '')
-		return [], ';'.join(([ '[0:v:0]%s[v]' % ','.join(filters or [ 'null' ]) ] if pictures else []) + ([ '[0:a:0]anull[a]' ] if sound else []))
+		filters = ([ 'fps=%s' % rate_text(fps) ] if fps else []) + picture_filters(clips[0]) + fit_filters(clips[0], size, join.get('fit') or 'bars')
+		extra, drawn = draw_filters(job, '[p]', 1, rate_text(fps or clips[0].get('fps'))) if pictures else ([], [])
+		return extra, ';'.join(([ '[0:v:0]%s[p]' % ','.join(filters or [ 'null' ]) ] + drawn if pictures else []) + ([ '[0:a:0]anull[a]' ] if sound else []))
 	# what is put together needs one steady frame rate
 	rate = rate_text(fps or clips[0].get('fps'))
 	graph = []
@@ -358,13 +458,70 @@ def build_graph(job : Dict[str, Any], size : tuple, fps : Optional[float], sound
 		graph.append('%sconcat=n=%d:v=%d:a=%d%s%s' % (names, len(clips), pictures, with_sound, '[x]' if pictures else '', '[y]' if with_sound else ''))
 		last, last_sound = '[x]', '[y]'
 	if pictures:
-		graph.append('%sfps=%s[v]' % (last, rate))
+		graph.append('%sfps=%s[p]' % (last, rate))
+		drawn_inputs, drawn = draw_filters(job, '[p]', first_extra + extra.count('-i'), rate)
+		extra += drawn_inputs
+		graph += drawn
 	if sound:
 		graph += mix_filters(job, last_sound, first_extra + extra.count('-i'))
 		extra += music_input(job)
 	elif with_sound:
 		graph.append('%sanullsink' % last_sound)
 	return extra, ';'.join(graph)
+
+
+def draw_filters(job : Dict[str, Any], name : str, index : int, rate : str) -> tuple:
+	"""the texts, logos and subtitles over the joined picture, as [v], and the inputs they need, the first with this index.
+	their files are the ones write_files makes"""
+	total = total_seconds(job)
+	# the drawn pictures last a little longer than the video, which ends it with shortest
+	extra, graph = [], []
+	for number, item in enumerate(job.get('items') or []):
+		start, end = item_span(job, item)
+		filters = [ 'format=rgba' ]
+		if start > 0 or end < total:
+			fade = min(ITEM_FADE, (end - start) / 2)
+			filters += [ 'fade=t=in:st=%.6f:d=%.6f:alpha=1' % (start, fade), 'fade=t=out:st=%.6f:d=%.6f:alpha=1' % (end - fade, fade) ]
+		extra += [ '-loop', '1', '-framerate', rate, '-t', '%.6f' % (total + 1), '-i', 'item%d.png' % number ]
+		graph.append('[%d:v:0]%s[i%d]' % (index + number, ','.join(filters), number))
+		graph.append("%s[i%d]overlay=x=main_w*%.6f-overlay_w/2:y=main_h*%.6f-overlay_h/2:format=auto:shortest=1:enable='between(t,%.6f,%.6f)'[d%d]" % (name, number, item.get('x'), item.get('y'), start - 0.001, end + 0.001, number))
+		name = '[d%d]' % number
+	burned = timeline_cues(job) and not has_track(job)
+	graph.append('%s%s[v]' % (name, 'ass=subtitles.ass' if burned else 'null'))
+	return extra, graph
+
+
+def write_files(job : Dict[str, Any], folder : str) -> None:
+	"""the files draw_filters and the subtitle track read, in the folder ffmpeg runs in"""
+	from ffstudio.video_text import item_image, write_ass, write_srt
+
+	job = as_still(job)
+	size = output_size(job)
+	for number, item in enumerate(job.get('items') or []):
+		if not item_image(item, size).save(os.path.join(folder, 'item%d.png' % number)):
+			raise OSError('a text or a logo could not be drawn')
+	cues = timeline_cues(job)
+	if cues and has_track(job):
+		write_srt(os.path.join(folder, 'subtitles.srt'), cues)
+	elif cues:
+		look = dict(SUBTITLES, **(job.get('subtitles') or {}))
+		write_ass(os.path.join(folder, 'subtitles.ass'), cues, size, look.get('size'), look.get('place'))
+
+
+def needs_folder(job : Dict[str, Any]) -> bool:
+	return job.get('kind') != 'audio' and (is_drawn_on(job) or any(effect(clip, 'steady') != 'off' for clip in job.get('clips')))
+
+
+def as_still(job : Dict[str, Any]) -> Dict[str, Any]:
+	"""for a single picture: the job of one frame from the playhead as the page shows it, wherever the cuts are"""
+	if job.get('kind') != 'images' or job.get('options').get('every') != 'current' or job.get('canvas'):
+		return job
+	number, frame = job.get('current')
+	clip = dict(job.get('clips')[number], parts = [ (frame, frame + 1) ], speed = 1.0, steady = 'off')
+	seconds = output_time(job, number, frame)
+	items = [ dict(item, shows = 'whole') for item in job.get('items') or [] if item_opacity(job, item, seconds) > 0 ]
+	# what is drawn has its place on the whole picture, alone the clip keeps its own size
+	return dict(job, clips = [ clip ], items = items, canvas = canvas_size(job) if is_drawn_on(job) else edited_size(clip))
 
 
 def mix_filters(job : Dict[str, Any], name : str, music_index : int) -> List[str]:
@@ -460,6 +617,7 @@ def part_path(path : str, is_file : bool = True) -> str:
 
 def build_commands(job : Dict[str, Any], target : str) -> List[List[str]]:
 	"""the ffmpeg arguments, one list per run, that write the job to target. for a series of pictures target is their folder"""
+	job = as_still(job)
 	return { 'video': video_commands, 'animation': animation_commands, 'images': image_commands, 'audio': audio_commands }[job.get('kind')](job, target)
 
 
@@ -469,17 +627,18 @@ def video_commands(job : Dict[str, Any], target : str) -> List[List[str]]:
 	if options.get('copy'):
 		return [ job_inputs(job) + [ '-map', '0:v:0' ] + ([ '-map', '0:a:0' ] if sound else [ '-an' ]) + [ '-c', 'copy', target ] ]
 	_, codec, quality_flag, qualities, video_args, audio_args = VIDEO_FORMATS[options.get('format')]
-	size = scaled_size(*edited_size(job.get('clips')[0]), options.get('size'))
 	quality = [ quality_flag, str(qualities[QUALITIES.index(options.get('quality'))]) ]
-	extra, graph = build_graph(job, size, options.get('fps'), sound)
-	return steady_commands(job, options.get('fps'), sound) + [ job_inputs(job) + extra + [ '-filter_complex', graph, '-map', '[v]' ] + ([ '-map', '[a]' ] if sound else []) + [ '-c:v', codec ] + quality + video_args + (audio_args if sound else []) + [ target ] ]
+	extra, graph = build_graph(job, output_size(job), options.get('fps'), sound)
+	track = []
+	if has_track(job):
+		track = [ '-map', '%d:s:0' % (job_inputs(job) + extra).count('-i'), '-c:s', SUBTITLE_CODECS[output_extension(job)] ]
+		extra = extra + [ '-i', 'subtitles.srt' ]
+	return steady_commands(job, options.get('fps'), sound) + [ job_inputs(job) + extra + [ '-filter_complex', graph, '-map', '[v]' ] + ([ '-map', '[a]' ] if sound else []) + track + [ '-c:v', codec ] + quality + video_args + (audio_args if sound else []) + [ target ] ]
 
 
 def animation_commands(job : Dict[str, Any], target : str) -> List[List[str]]:
 	options = job.get('options')
-	full_width, full_height = edited_size(job.get('clips')[0])
-	width = min(options.get('width') or full_width, full_width)
-	extra, graph = build_graph(job, (width, max(1, round(full_height * width / full_width))), options.get('fps'), False)
+	extra, graph = build_graph(job, output_size(job), options.get('fps'), False)
 	inputs = job_inputs(job) + extra
 	once = options.get('loop') == 'once'
 	steady = steady_commands(job, options.get('fps'), False)
@@ -497,12 +656,7 @@ def animation_commands(job : Dict[str, Any], target : str) -> List[List[str]]:
 def image_commands(job : Dict[str, Any], target : str) -> List[List[str]]:
 	options = job.get('options')
 	every = options.get('every')
-	if every == 'current':
-		# one frame from the playhead as the page shows it, wherever the cuts are
-		number, frame = job.get('current')
-		job = dict(job, clips = [ dict(job.get('clips')[number], parts = [ (frame, frame + 1) ], speed = 1.0, steady = 'off') ])
-	size = edited_size(job.get('clips')[0])
-	extra, graph = build_graph(job, scaled_size(*size, options.get('size')) if options.get('size') else size, None, False)
+	extra, graph = build_graph(job, output_size(job), None, False)
 	filters = []
 	if every.endswith('s'):
 		filters.append("select='isnan(prev_selected_t)+gte(t-prev_selected_t,%.4f)'" % (1 / float(every[:-1]) - 0.002))
@@ -539,7 +693,7 @@ class Exporter(QObject):
 		self.step = 0
 		self.output = ''
 		self.part = ''
-		# a folder of its own for what ffmpeg finds out about the camera, '' when it is not needed
+		# a folder of its own for the texts, the subtitles and what ffmpeg finds out about the camera, '' when it is not needed
 		self.folder = ''
 		self.errors = b''
 		self.buffer = b''
@@ -564,9 +718,12 @@ class Exporter(QObject):
 		self.started_at = time.monotonic()
 		try:
 			os.makedirs(os.path.dirname(output) if is_file else self.part, exist_ok = True)
-			self.folder = tempfile.mkdtemp(prefix = 'studioff-') if any(effect(clip, 'steady') != 'off' for clip in job.get('clips')) else ''
+			self.folder = tempfile.mkdtemp(prefix = 'studioff-') if needs_folder(job) else ''
+			if self.folder:
+				write_files(job, self.folder)
 		except OSError as error:
-			self.finished.emit('', 'The output folder could not be made: %s' % (error.strerror or error))
+			self.clean_up()
+			self.finished.emit('', 'The save could not be prepared: %s' % (error.strerror or error))
 			return
 		self.run_step()
 
