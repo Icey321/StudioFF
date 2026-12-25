@@ -10,6 +10,7 @@ import zipfile
 
 import cv2
 import numpy
+from PySide6.QtCore import QObject, Signal
 
 from unittest import mock
 
@@ -21,7 +22,7 @@ from ffstudio.media import VideoReader, format_seconds
 from ffstudio.output_name import build_output, build_output_path, clean_name, expand, unknown_tags
 from ffstudio.runner import PreviewWorker, ProcessRunner
 from ffstudio.schema import Schema, build_option_args, effective_option_values
-from ffstudio.session import load_values
+from ffstudio.session import OptionStore, load_values
 from ffstudio.stream_client import FrameGate, allowed_api_keys, api_state_values, upload_ready_path
 from ffstudio.webcam_options import webcam_locks
 from ffstudio.updater import APP_ROOT, RETIRED_FILES, download_release
@@ -258,6 +259,41 @@ class FaceSelectorMapTest(unittest.TestCase):
 		self.assertEqual(option.get('group'), 'frame_extraction')
 		self.assertEqual(MAP_SELECTOR_SCHEMA.split_label(option), ('Start', 'Trim frame'))
 		self.assertEqual(config.rename_options({ 'trim_frame_start': 5, 'trim_frame_end': 9 }), { 'media_start': 5, 'media_end': 9 })
+
+
+class FakeSession(QObject):
+	favorites_changed = Signal()
+	schema_changed = Signal()
+
+	def __init__(self, stored = None) -> None:
+		super().__init__()
+		self.schema = None
+		self.values = {}
+		self.config = mock.Mock()
+		self.stored = dict(stored or {})
+		self.config.get = self.stored.get
+		self.config.set = self.stored.__setitem__
+
+
+class OptionStoreTest(unittest.TestCase):
+	SCHEMA = Schema({ 'options': { 'face_selector_mode': { 'default': 'reference', 'group': 'face_selector' } } })
+
+	def load(self, stored = None):
+		session = FakeSession(stored)
+		store = OptionStore(session, 'webcam_options', 'webcam_processor_order', { 'face_selector_mode': 'many' })
+		before = dict(session.stored)
+		session.schema = self.SCHEMA
+		session.values = { 'face_selector_mode': 'reference' }
+		session.schema_changed.emit()
+		return before, store.values.get('face_selector_mode')
+
+	def test_page_default_survives_a_first_start_without_schema(self) -> None:
+		self.assertEqual(self.load(), ({}, 'many'))
+		self.assertEqual(self.load({ 'webcam_options': {} })[1], 'many')
+
+	def test_stored_values_survive_a_start_without_schema(self) -> None:
+		stored = { 'webcam_options': { 'face_selector_mode': 'one' } }
+		self.assertEqual(self.load(stored), (stored, 'one'))
 
 
 class FaceMappingTest(unittest.TestCase):

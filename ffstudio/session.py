@@ -560,13 +560,15 @@ class OptionStore(QObject):
 	def init_values(self) -> None:
 		# the first time they start as a copy of the session's values, with the page's own defaults
 		stored = self.config.get(self.values_key)
-		self.load(stored if stored is not None else dict(self.session.values, **self.defaults))
+		self.load(stored or dict(self.session.values, **self.defaults))
 
 	def load(self, values : Dict[str, Any]) -> None:
 		# rows keep a reference to this dict, so it is filled again rather than replaced
 		self.values.clear()
 		self.values.update(load_values(self.schema, values))
-		self.config.set(self.values_key, dict(self.values))
+		# before facefusion's options are read there are no values, storing that would lose the page's own defaults
+		if self.schema:
+			self.config.set(self.values_key, dict(self.values))
 
 	def on_schema_changed(self) -> None:
 		self.init_values()

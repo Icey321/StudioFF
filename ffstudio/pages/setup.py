@@ -1362,8 +1362,10 @@ class SetupPage(QWidget):
 
 	def refresh_processor_switches(self) -> None:
 		for switch in self.processor_switches.values():
-			switch.parentWidget().setParent(None)
-			switch.parentWidget().deleteLater()
+			# held in a variable, without a parent the cell is deleted as soon as nothing refers to it
+			cell = switch.parentWidget()
+			cell.setParent(None)
+			cell.deleteLater()
 		self.processor_switches = {}
 		schema = self.session.schema
 		installed = list(schema.processors) if schema else []
