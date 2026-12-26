@@ -23,7 +23,7 @@
 
 - FaceFusion Install and FaceFusion Updates (check, Use Tested Version, Update to Latest, Go Back)
   are hidden for now with `FACEFUSION_MANAGEMENT = False` in `ffstudio/__init__.py`. The code stays.
-  Nik decides later whether to bring them back or keep a separate full version (Nik, 2026-11-07).
+  Nik decides later whether to bring them back or keep a separate full version (Nik, 2026-11-07; "stay hidden for now", 2026-12-25).
   While hidden, release notes drop the "press **Use Tested Version**" sentence below.
 
 - Every GitHub release's notes start with the FaceFusion it was tested with, never "or newer"

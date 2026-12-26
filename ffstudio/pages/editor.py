@@ -15,7 +15,7 @@ from ffstudio.pages.studio import EdgeGrip, StudioPage, card_header, elastic, to
 from ffstudio.platforms import show_in_folder
 from ffstudio.session import Session
 from ffstudio.video_clips import SHAPES, CutList, PictureEdit
-from ffstudio.video_export import EFFECTS, LOSSLESS_AUDIO, PICTURE, SIDE, SOUND, SUBTITLES, Exporter, automatic_name, can_copy, canvas_size, clip_seconds, color_values, framed_size, has_sound, image_count, is_drawn_on, is_edited, item_opacity, output_extension, output_path, output_time, probe_streams, scaled_size, total_seconds, zoom_at
+from ffstudio.video_export import COLOR_MATRICES, EFFECTS, LOSSLESS_AUDIO, PICTURE, SIDE, SOUND, SUBTITLES, Exporter, automatic_name, can_copy, canvas_size, clip_seconds, color_values, framed_size, has_sound, image_count, is_drawn_on, is_edited, item_opacity, output_extension, output_path, output_time, probe_streams, scaled_size, total_seconds, zoom_at
 from ffstudio.video_images import RUN_LENGTH, STILL_EXTENSIONS, RunReader, StillReader, clear_images, find_runs, is_image, list_run, natural_key, prepare_image, run_ends, run_pattern
 from ffstudio.video_text import COLORS, LARGEST, LOGO_EXTENSIONS, SMALLEST, SUBTITLE_FORMATS, Item, item_rect, paint_item, paint_names, paint_subtitle, read_subtitles
 from ffstudio.widgets import MAIN_BAR_HEIGHT, CollapsibleCard, DisabledToolTipFilter, DriveLabel, PreviewView, StatusLabel, add_edit_button, guard_wheel, with_drive_bar
@@ -118,7 +118,7 @@ class Clip:
 				job.update({ 'sound_file': self.sound_path, 'audio': True })
 		if self.side:
 			side = self.side
-			job['side'] = dict(self.side_look, path = side.path, fps = side.reader.fps, frames = side.reader.frame_count, width = side.width, height = side.height, hdr = bool(side.streams.get('hdr')), start = side.start)
+			job['side'] = dict(self.side_look, path = side.path, fps = side.reader.fps, frames = side.reader.frame_count, width = side.width, height = side.height, hdr = bool(side.streams.get('hdr')), unmarked = bool(side.streams.get('unmarked')), start = side.start)
 			if self.side_look.get('sound') == 'original':
 				job.update({ 'sound_file': side.path, 'sound_start': side.start, 'audio': bool(side.streams.get('audio')) })
 		return job
@@ -178,7 +178,7 @@ class Clip:
 		return gone
 
 	def own_job(self) -> Dict[str, Any]:
-		return dict({ 'path': self.path, 'parts': self.cuts.ranges(), 'frames': self.frames, 'fps': self.fps, 'width': self.width, 'height': self.height, 'hdr': bool(self.streams.get('hdr')), 'audio': self.streams.get('audio', True) }, **self.edit.job(self.width, self.height), **self.effects, cues = self.cues)
+		return dict({ 'path': self.path, 'parts': self.cuts.ranges(), 'frames': self.frames, 'fps': self.fps, 'width': self.width, 'height': self.height, 'hdr': bool(self.streams.get('hdr')), 'unmarked': bool(self.streams.get('unmarked')), 'audio': self.streams.get('audio', True) }, **self.edit.job(self.width, self.height), **self.effects, cues = self.cues)
 
 
 def open_video(path : str) -> Optional[tuple]:
@@ -237,13 +237,32 @@ def fit_frame(frame, width : int, height : int):
 	return cv2.copyMakeBorder(frame, top, height - inner[1] - top, left, width - inner[0] - left, cv2.BORDER_CONSTANT) if left or top else frame
 
 
-def color_frame(frame, clip : Clip, weights : Tuple[float, float, float] = (0.114, 0.587, 0.299)):
-	"""the frame with its colors changed the way ffmpeg's eq filter does it, which works on brightness and color apart.
-	weights is how much blue, green and red count for the brightness, cv2 reads every video with these"""
+def color_weights(name : str):
+	"""how much blue, green and red count for the brightness"""
+	red, blue = COLOR_MATRICES[name]
+	return numpy.array([ blue, 1 - red - blue, red ])
+
+
+def decode_matrix(name : str):
+	"""turns brightness and the two color differences into blue, green and red"""
+	blue, green, red = color_weights(name)
+	return numpy.array([ [ 1, 2 * (1 - blue), 0 ], [ 1, -2 * blue * (1 - blue) / green, -2 * red * (1 - red) / green ], [ 1, 0, 2 * (1 - red) ] ])
+
+
+def true_colors(frame, streams : Dict[str, Any]):
+	"""a frame from cv2 in the video's own colors. cv2 reads every video as bt601, most hd ones are bt709"""
+	name = streams.get('matrix', 'bt601')
+	if name == 'bt601':
+		return frame
+	return cv2.transform(frame, (decode_matrix(name) @ numpy.linalg.inv(decode_matrix('bt601'))).astype(numpy.float32))
+
+
+def color_frame(frame, clip : Clip):
+	"""the frame with its colors changed the way ffmpeg's eq filter does it, which works on brightness and color apart"""
 	brightness, contrast, saturation = color_values(clip.effects)
 	if (brightness, contrast, saturation) == (0, 1, 1):
 		return frame
-	matrix = numpy.eye(3, dtype = numpy.float32) * saturation + (contrast - saturation) * numpy.array(weights, numpy.float32)
+	matrix = numpy.eye(3, dtype = numpy.float32) * saturation + (contrast - saturation) * color_weights(clip.streams.get('matrix', 'bt601')).astype(numpy.float32)
 	# video keeps black at 16 and white at 235 of 255
 	shift = (contrast * (16 / 255 - 0.5) + 0.5 + brightness - 16 / 255) * 255 * 255 / 219
 	return cv2.transform(frame, numpy.hstack([ matrix, numpy.full((3, 1), shift, numpy.float32) ]))
@@ -293,10 +312,12 @@ class VideoScan(QThread):
 		clip.picture_count = self.count
 
 	def run(self) -> None:
+		streams = {}
 		if self.clip.is_run():
 			reader = RunReader(self.clip.run)
 		else:
-			self.streams_found.emit(probe_streams(self.path))
+			streams = probe_streams(self.path)
+			self.streams_found.emit(streams)
 			reader = VideoReader(self.path)
 		for index in range(self.count):
 			if self.cancelled:
@@ -306,7 +327,7 @@ class VideoScan(QThread):
 				height, width = frame.shape[:2]
 				if height > self.HEIGHT:
 					frame = cv2.resize(frame, (max(1, round(width * self.HEIGHT / height)), self.HEIGHT), interpolation = cv2.INTER_AREA)
-				self.picture_found.emit(index, frame)
+				self.picture_found.emit(index, true_colors(frame, streams))
 		reader.release()
 
 
@@ -1062,6 +1083,31 @@ class SliderLine(QWidget):
 		self.changed.emit()
 
 
+class DetailsLabel(CaptionLabel):
+	"""a file's name among its details. in a narrow window the name gets shorter in its middle, so the details stay whole"""
+	# the name never gets shorter than this
+	LEAST = 48
+
+	def __init__(self, parent : QWidget) -> None:
+		super().__init__(parent)
+		self.parts = ('', '', '')
+		elastic(self)
+
+	def set_parts(self, before : str, name : str, after : str) -> None:
+		self.parts = (before, name, after)
+		self.fit()
+
+	def fit(self) -> None:
+		before, name, after = self.parts
+		metrics = self.fontMetrics()
+		room = self.width() - metrics.horizontalAdvance(before + after) - 2
+		self.setText(before + metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, max(self.LEAST, room)) + after)
+
+	def resizeEvent(self, event) -> None:
+		super().resizeEvent(event)
+		self.fit()
+
+
 class VideoCard(SimpleCardWidget):
 	"""the picture, the clips, the timeline and the player buttons"""
 	trim_changed = Signal()
@@ -1106,7 +1152,9 @@ class VideoCard(SimpleCardWidget):
 		layout.setContentsMargins(16, 12, 12, 14)
 		layout.setSpacing(8)
 		header = card_header('Video', self)
-		self.info_label = elastic(CaptionLabel('', self))
+		# the details get all of the header's room
+		header.removeItem(header.itemAt(1))
+		self.info_label = DetailsLabel(self)
 		self.info_label.setTextColor(*GRAY)
 		self.info_label.installEventFilter(ToolTipFilter(self.info_label))
 		header.insertWidget(1, self.info_label, 1)
@@ -1319,7 +1367,7 @@ class VideoCard(SimpleCardWidget):
 		clips = self.page.clips
 		self.add_button.setToolTip('Add another video or images, to join them' if clips else 'Choose a video or images')
 		if not clip:
-			self.info_label.setText('')
+			self.info_label.set_parts('', '', '')
 			self.info_label.setToolTip('')
 			self.time_label.setText('')
 			self.keep_label.setText('')
@@ -1332,8 +1380,10 @@ class VideoCard(SimpleCardWidget):
 		else:
 			details = [ '(%s) images' % format(len(clip.run), ',') ] if clip.is_run() else []
 			details += [ size, '%s fps' % format_fps(clip.fps), format_length(clip.frames / clip.fps) ]
-		self.info_label.setText('  ·  '.join(([ '(%d) clips' % len(clips) ] if len(clips) > 1 else []) + [ os.path.basename(clip.path) ] + details))
-		self.info_label.setToolTip(clip.path)
+		dot = '  ·  '
+		before = '(%d) clips' % len(clips) + dot if len(clips) > 1 else ''
+		self.info_label.set_parts(before, os.path.basename(clip.path), dot + dot.join(details))
+		self.info_label.setToolTip('%s\n%s' % (clip.path, dot.join(details)))
 		self.time_label.setText('%s  ·  #%d' % (format_position(position / clip.fps), position))
 		ranges, count = cuts.ranges(), cuts.count()
 		if clip.is_still():
@@ -1402,7 +1452,7 @@ class VideoCard(SimpleCardWidget):
 			frame = self.crop_frame(frame, clip)
 		if clip.is_still():
 			frame = zoom_frame(frame, zoom_at(clip.job(), clip.position / max(1, clip.frames - 1)))
-		self.show_picture(to_pixmap(color_frame(frame, clip)), clip.position)
+		self.show_picture(to_pixmap(color_frame(true_colors(frame, clip.streams), clip)), clip.position)
 		self.crop_overlay.update()
 		self.draw_overlay.update()
 
@@ -1437,7 +1487,7 @@ class VideoCard(SimpleCardWidget):
 			frame = turn_frame(fit_frame(frame, max(1, round(clip.width * scale)), max(1, round(clip.height * scale))), clip.edit)
 			if clip.edit.crop_pixels(clip.width, clip.height):
 				frame = self.crop_frame(frame, clip)
-			other = to_pixmap(frame)
+			other = to_pixmap(true_colors(frame, clip.side.streams))
 		pictures = [ other, pixmap ] if look.get('first') != 'result' else [ pixmap, other ]
 		layout = look.get('layout')
 		whole = QPixmap(width * (2 if layout == 'side' else 1), height * (2 if layout == 'stack' else 1))
@@ -1644,7 +1694,7 @@ class VideoCard(SimpleCardWidget):
 		if color_values(self.clip.effects) != (0, 1, 1):
 			image = image.convertToFormat(QImage.Format.Format_BGR888)
 			frame = numpy.frombuffer(image.constBits(), numpy.uint8).reshape(image.height(), image.bytesPerLine())[:, :image.width() * 3].reshape(image.height(), image.width(), 3)
-			return to_pixmap(color_frame(frame, self.clip, (0.0722, 0.7152, 0.2126) if min(self.clip.width, self.clip.height) >= 720 else (0.114, 0.587, 0.299)))
+			return to_pixmap(color_frame(frame, self.clip))
 		return QPixmap.fromImage(image)
 
 	def on_media_status(self, status) -> None:
@@ -3019,6 +3069,8 @@ class EditorPage(QWidget):
 	def on_streams_found(self, clip : Clip, streams : Dict[str, Any]) -> None:
 		clip.streams = streams
 		self.refresh_all()
+		# now with its right colors
+		self.video_card.show_frame()
 
 	def on_picture_found(self, clip : Clip, index : int, frame) -> None:
 		clip.pictures[index] = to_pixmap(frame)

@@ -45,21 +45,41 @@ HDR_TRANSFERS = [ 'smpte2084', 'arib-std-b67' ]
 TONEMAP = 'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p'
 
 
+# how much red and blue count for the brightness in each way a video can store its colors
+COLOR_MATRICES = { 'bt709': (0.2126, 0.0722), 'bt601': (0.299, 0.114), 'bt2020': (0.2627, 0.0593) }
+MATRIX_NAMES = { 'bt709': 'bt709', 'bt2020nc': 'bt2020', 'bt2020c': 'bt2020' }
+
+
+def color_matrix(stream : Dict[str, Any]) -> tuple:
+	"""which of COLOR_MATRICES a video uses, and whether that is a guess. a file that does not say is taken the way players
+	do it, by its height"""
+	if not str(stream.get('pix_fmt')).startswith('yuv'):
+		return 'bt601', False
+	space = stream.get('color_space', 'unknown')
+	if space in [ 'unknown', 'unspecified', 'reserved' ]:
+		return 'bt709' if int(stream.get('height') or 0) > 576 else 'bt601', True
+	return MATRIX_NAMES.get(space, 'bt601'), False
+
+
 def probe_streams(path : str) -> Dict[str, Any]:
-	"""whether the file has sound and hdr colors. a file that cannot be probed counts as having sound, ffmpeg then says so itself"""
+	"""whether the file has sound and hdr colors, and how its colors are stored. a file that cannot be probed counts as having sound, ffmpeg then says so itself"""
 	ffprobe = shutil.which('ffprobe')
 	try:
-		output = subprocess.run([ ffprobe or 'ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,color_transfer', '-of', 'json', path ], capture_output = True, timeout = 20, creationflags = CREATE_NO_WINDOW).stdout
+		output = subprocess.run([ ffprobe or 'ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,color_transfer,color_space,pix_fmt,height', '-of', 'json', path ], capture_output = True, timeout = 20, creationflags = CREATE_NO_WINDOW).stdout
 		streams = json.loads(output).get('streams') or []
 	except (OSError, ValueError, subprocess.SubprocessError):
 		streams = []
 	if not streams:
 		return { 'audio': True, 'hdr': False }
 	videos = [ stream for stream in streams if stream.get('codec_type') == 'video' ]
+	matrix, guessed = color_matrix(videos[0]) if videos else ('bt601', False)
 	return\
 	{
 		'audio': any(stream.get('codec_type') == 'audio' for stream in streams),
-		'hdr': bool(videos) and videos[0].get('color_transfer') in HDR_TRANSFERS and has_zscale()
+		'hdr': bool(videos) and videos[0].get('color_transfer') in HDR_TRANSFERS and has_zscale(),
+		'matrix': matrix,
+		# ffmpeg takes a file that does not say for bt601, so it has to be told
+		'unmarked': guessed and matrix == 'bt709'
 	}
 
 
@@ -76,12 +96,13 @@ def has_zscale() -> bool:
 #   kind: video, animation, images or audio, options: that tab's choices
 #   clips: per clip its path, size, fps, frames, audio, hdr, the kept parts as (start, end) frames, and rotate, flip_h, flip_v and
 #     crop (x, y, width, height) from PictureEdit.job
+#     unmarked: an hd video that does not say how its colors are stored, see color_matrix
 #     and what EFFECTS holds: speed, smooth (new frames in slow motion), pitch (kept or not), steady, edges, volume and the
 #       changes to the picture. cues are its subtitles as (start, end, text) in seconds of the file
 #   items: the texts and logos, see Item.job in video_text. subtitles: what SUBTITLES holds
 #     still: an image that shows for as long as its frames last, file is its png and zoom how it moves (see zoom_at)
 #     sequence: numbered images as (the pattern of their names, the first number)
-#     side: the original shown beside it: path, fps, width, height, hdr, start in seconds, and what SIDE holds
+#     side: the original shown beside it: path, fps, width, height, hdr, unmarked, start in seconds, and what SIDE holds
 #     sound_file: where its sound comes from when that is another file, from sound_start seconds on
 #   mix: what SOUND holds, for the sound of the whole video
 #   join: style ('cut', 'fade' or 'black'), seconds and fit ('bars' or 'fill'), only used with several clips
@@ -113,6 +134,8 @@ MUSIC_FADE = 2.0
 SIDE = { 'layout': 'side', 'first': 'original', 'names': True, 'sound': 'result' }
 # a slow zoom grows by this much a second, up to the second number
 ZOOM_SPEED, ZOOM_MOST = 0.04, 0.25
+# for a video that does not say how its colors are stored
+MARK_COLORS = 'setparams=colorspace=bt709'
 # an image's colors turned into those of a video, and marked as such. unmarked ones come out a little off in most players
 IMAGE_COLORS = 'scale=out_color_matrix=bt709:out_range=tv,format=yuv444p'
 
@@ -336,7 +359,7 @@ def color_values(clip : Dict[str, Any]) -> tuple:
 
 def picture_filters(clip : Dict[str, Any], index : int = 0) -> List[str]:
 	"""hdr colors, stripes and grain, then steadied, turned, flipped and cropped, at last the look. index is the input's number"""
-	filters = [ IMAGE_COLORS ] if is_image(clip) else [ TONEMAP ] if clip.get('hdr') else []
+	filters = [ IMAGE_COLORS ] if is_image(clip) else [ TONEMAP ] if clip.get('hdr') else [ MARK_COLORS ] if clip.get('unmarked') else []
 	filters += [ 'bwdif=mode=send_frame:deint=all' ] if effect(clip, 'stripes') else []
 	filters += [ GRAIN[effect(clip, 'grain')] ] if effect(clip, 'grain') != 'off' else []
 	filters += shape_filters(clip, index)
@@ -399,7 +422,7 @@ def side_graph(clip : Dict[str, Any], index : int, original : int, names : int, 
 	count = max(1, round((part[1] - part[0]) / clip.get('fps') * Fraction(rate)))
 	# its last picture over and over
 	last = [ 'reverse', 'loop=loop=-1:size=1', 'setpts=N/(%s)/TB' % rate, 'trim=end_frame=%d' % (count + 2) ] if original_is_over(clip, part) else []
-	other = last + [ 'fps=%s' % rate ] + ([ TONEMAP ] if side.get('hdr') else []) + fit_filters({ 'width': side.get('width'), 'height': side.get('height') }, size, 'bars') + shape_filters(clip, index)
+	other = last + [ 'fps=%s' % rate ] + ([ TONEMAP ] if side.get('hdr') else [ MARK_COLORS ] if side.get('unmarked') else []) + fit_filters({ 'width': side.get('width'), 'height': side.get('height') }, size, 'bars') + shape_filters(clip, index)
 	# both go on with their last picture and the two together are cut to length, after a steady rate: ffmpeg gives what it puts
 	# side by side no length, which would lose the last frame. an original that is over sooner stays that way too
 	# not without an end: with no picture at all to go on with, ffmpeg would never finish

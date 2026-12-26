@@ -444,6 +444,18 @@ class DownloadReleaseTest(unittest.TestCase):
 				download_release(pathlib.Path(path).as_uri(), lambda done, total: None)
 
 
+class VideoColorTest(unittest.TestCase):
+	def test_color_matrix(self) -> None:
+		from ffstudio.video_export import color_matrix
+
+		self.assertEqual(color_matrix({ 'pix_fmt': 'yuv420p', 'height': 1080, 'color_space': 'bt709' }), ('bt709', False))
+		self.assertEqual(color_matrix({ 'pix_fmt': 'yuv420p', 'height': 1080, 'color_space': 'smpte170m' }), ('bt601', False))
+		# a file that does not say goes by its height
+		self.assertEqual(color_matrix({ 'pix_fmt': 'yuv420p', 'height': 1080 }), ('bt709', True))
+		self.assertEqual(color_matrix({ 'pix_fmt': 'yuv420p', 'height': 480 }), ('bt601', True))
+		self.assertEqual(color_matrix({ 'pix_fmt': 'gbrp', 'height': 1080 }), ('bt601', False))
+
+
 if __name__ == '__main__':
 	unittest.main()
 
