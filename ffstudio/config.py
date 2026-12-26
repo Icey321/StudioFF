@@ -129,6 +129,10 @@ DEFAULT_CONFIG : Dict[str, Any] =\
 	'last_subtitle_folder': '',
 	'editor_output_dir': '',
 	'editor_muted': False,
+	# how tall the film strip was dragged, in pixels
+	'editor_strip_height': 58,
+	# the clips on the page and all that was done to them, opened again at the next start
+	'editor_work': {},
 	'last_editor_folder': ''
 }
 

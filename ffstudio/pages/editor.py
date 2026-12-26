@@ -1,21 +1,22 @@
 """the Video Editor page: cut, join, crop and turn videos and images and save them as a video, an animation, pictures or sound, all with ffmpeg"""
+import math
 import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy
-from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
-from PySide6.QtWidgets import QBoxLayout, QFileDialog, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QBoxLayout, QFileDialog, QHBoxLayout, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, ComboBox, FluentIcon, IconWidget, IndeterminateProgressBar, LineEdit, PrimaryPushButton, ProgressBar, PushButton, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, Slider, SwitchButton, ToolTipFilter, isDarkTheme, themeColor
 
 from ffstudio.media import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, VideoReader, format_length, format_seconds, is_animated_webp, media_kind, needs_conversion, to_pixmap, usable_path
-from ffstudio.pages.studio import StudioPage, card_header, elastic, tool_button
+from ffstudio.pages.studio import EdgeGrip, StudioPage, card_header, elastic, tool_button
 from ffstudio.platforms import show_in_folder
 from ffstudio.session import Session
 from ffstudio.video_clips import SHAPES, CutList, PictureEdit
 from ffstudio.video_export import EFFECTS, LOSSLESS_AUDIO, PICTURE, SIDE, SOUND, SUBTITLES, Exporter, automatic_name, can_copy, canvas_size, clip_seconds, color_values, framed_size, has_sound, image_count, is_drawn_on, is_edited, item_opacity, output_extension, output_path, output_time, probe_streams, scaled_size, total_seconds, zoom_at
-from ffstudio.video_images import RUN_LENGTH, STILL_EXTENSIONS, RunReader, StillReader, clear_images, find_runs, is_image, natural_key, prepare_image, run_pattern
+from ffstudio.video_images import RUN_LENGTH, STILL_EXTENSIONS, RunReader, StillReader, clear_images, find_runs, is_image, list_run, natural_key, prepare_image, run_ends, run_pattern
 from ffstudio.video_text import COLORS, LARGEST, LOGO_EXTENSIONS, SMALLEST, SUBTITLE_FORMATS, Item, item_rect, paint_item, paint_names, paint_subtitle, read_subtitles
 from ffstudio.widgets import MAIN_BAR_HEIGHT, CollapsibleCard, DisabledToolTipFilter, DriveLabel, PreviewView, StatusLabel, add_edit_button, guard_wheel, with_drive_bar
 
@@ -58,6 +59,8 @@ class Clip:
 
 	def __init__(self, path : str, reader, frame, fps : float, frames : int) -> None:
 		self.path = path
+		# the file that was opened, path is a copy of it when it had to be converted
+		self.source = path
 		self.reader = reader
 		self.fps = fps
 		self.frames = frames
@@ -81,6 +84,8 @@ class Clip:
 		self.cues : List[Tuple[float, float, str]] = []
 		self.position = 0
 		self.pictures : Dict[int, QPixmap] = {}
+		# how many pictures there will be, spread evenly over the clip
+		self.picture_count = 1
 		# what probe_streams found, empty until it has looked
 		self.streams : Dict[str, Any] = {}
 
@@ -113,10 +118,64 @@ class Clip:
 				job.update({ 'sound_file': self.sound_path, 'audio': True })
 		if self.side:
 			side = self.side
-			job['side'] = dict(self.side_look, path = side.path, fps = side.reader.fps, width = side.width, height = side.height, hdr = bool(side.streams.get('hdr')), start = side.start)
+			job['side'] = dict(self.side_look, path = side.path, fps = side.reader.fps, frames = side.reader.frame_count, width = side.width, height = side.height, hdr = bool(side.streams.get('hdr')), start = side.start)
 			if self.side_look.get('sound') == 'original':
 				job.update({ 'sound_file': side.path, 'sound_start': side.start, 'audio': bool(side.streams.get('audio')) })
 		return job
+
+	def work(self) -> Dict[str, Any]:
+		"""all that is needed to open it again the way it is, see restore()"""
+		return\
+		{
+			'kind': 'still' if self.is_still() else 'run' if self.is_run() else 'video',
+			'path': self.source,
+			'run': run_ends(self.run) if self.run else [],
+			'frames': self.frames,
+			'fps': self.fps,
+			'seconds': self.seconds,
+			'zoom': self.zoom,
+			'sound_path': self.sound_path,
+			'side': { 'path': self.side.path, 'start': self.side.start } if self.side else None,
+			'marks': list(self.cuts.marks),
+			'kept': list(self.cuts.kept),
+			'edit': { name: getattr(self.edit, name) for name in [ 'rotate', 'flip_h', 'flip_v', 'shape', 'box' ] },
+			'effects': dict(self.effects),
+			'subtitles': self.subtitles,
+			'position': self.position
+		}
+
+	def restore(self, work : Dict[str, Any]) -> List[str]:
+		"""puts back what work() kept, and returns the files that are gone"""
+		gone = []
+		self.seconds, self.zoom = work.get('seconds'), work.get('zoom')
+		if self.is_run():
+			self.fps = work.get('fps')
+		for name, value in work.get('edit').items():
+			setattr(self.edit, name, tuple(value) if name == 'box' and value else value)
+		self.effects.update({ name: value for name, value in work.get('effects').items() if name in EFFECTS })
+		if work.get('sound_path'):
+			if os.path.isfile(work.get('sound_path')):
+				self.sound_path = work.get('sound_path')
+			else:
+				gone.append(work.get('sound_path'))
+		if work.get('subtitles'):
+			self.cues = read_subtitles(work.get('subtitles')) if os.path.isfile(work.get('subtitles')) else []
+			if self.cues:
+				self.subtitles = work.get('subtitles')
+			else:
+				gone.append(work.get('subtitles'))
+		if work.get('side'):
+			path = work.get('side').get('path')
+			opened = open_video(path) if os.path.isfile(path) else None
+			if opened:
+				self.side = Original(path, *opened)
+				self.side.start = work.get('side').get('start')
+			else:
+				gone.append(path)
+		# a file that was made again with another length starts whole
+		if not self.is_still() and work.get('frames') == self.frames:
+			self.cuts.marks, self.cuts.kept = list(work.get('marks')), list(work.get('kept'))
+		return gone
 
 	def own_job(self) -> Dict[str, Any]:
 		return dict({ 'path': self.path, 'parts': self.cuts.ranges(), 'frames': self.frames, 'fps': self.fps, 'width': self.width, 'height': self.height, 'hdr': bool(self.streams.get('hdr')), 'audio': self.streams.get('audio', True) }, **self.edit.job(self.width, self.height), **self.effects, cues = self.cues)
@@ -220,13 +279,18 @@ class VideoScan(QThread):
 	streams_found = Signal(object)
 	picture_found = Signal(int, object)
 	PICTURES = 14
-	HEIGHT = 120
+	# a narrow video has room for more of them
+	MOST_PICTURES = 36
+	# enough for the tallest strip
+	HEIGHT = 320
 
 	def __init__(self, clip : Clip, parent : QWidget) -> None:
 		super().__init__(parent)
 		self.path = clip.path
 		self.clip = clip
 		self.cancelled = False
+		self.count = min(self.MOST_PICTURES, max(self.PICTURES, math.ceil(1000 * clip.height / clip.width / TrimTimeline.PICTURE_HEIGHT)))
+		clip.picture_count = self.count
 
 	def run(self) -> None:
 		if self.clip.is_run():
@@ -234,13 +298,14 @@ class VideoScan(QThread):
 		else:
 			self.streams_found.emit(probe_streams(self.path))
 			reader = VideoReader(self.path)
-		for index in range(self.PICTURES):
+		for index in range(self.count):
 			if self.cancelled:
 				break
-			frame = reader.read(int(reader.frame_count * (index + 0.5) / self.PICTURES))
+			frame = reader.read(int(reader.frame_count * (index + 0.5) / self.count))
 			if frame is not None:
 				height, width = frame.shape[:2]
-				frame = cv2.resize(frame, (max(1, round(width * self.HEIGHT / height)), self.HEIGHT), interpolation = cv2.INTER_AREA)
+				if height > self.HEIGHT:
+					frame = cv2.resize(frame, (max(1, round(width * self.HEIGHT / height)), self.HEIGHT), interpolation = cv2.INTER_AREA)
 				self.picture_found.emit(index, frame)
 		reader.release()
 
@@ -252,7 +317,9 @@ class TrimTimeline(QWidget):
 	the part the playhead is in is the one the buttons work on, a click on a part moves the playhead there"""
 	seeked = Signal(int)
 	trimmed = Signal()
+	# the strip's own height and how tall it can be dragged
 	PICTURE_HEIGHT = 58
+	TALLEST = 320
 	MARGIN = 14
 	GRIP = 12
 	RULER_HEIGHT = 26
@@ -262,7 +329,14 @@ class TrimTimeline(QWidget):
 
 	def __init__(self, parent : QWidget) -> None:
 		super().__init__(parent)
-		self.setFixedHeight(self.RULER_HEIGHT + self.PICTURE_HEIGHT + 8)
+		# a tall strip gives way when the window gets too low for it
+		self.setMinimumHeight(self.RULER_HEIGHT + self.PICTURE_HEIGHT + 8)
+		self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+		self.picture_height = self.PICTURE_HEIGHT
+		self.set_picture_height(self.PICTURE_HEIGHT)
+		# the pictures at the strip's size, and what they were made for
+		self.strip = QPixmap()
+		self.strip_key : Any = None
 		self.setMouseTracking(True)
 		self.clip : Optional[Clip] = None
 		# the number of the mark the mouse drags or is over, 'seek' for the playhead, None for nothing
@@ -274,8 +348,43 @@ class TrimTimeline(QWidget):
 		self.dragging = self.hovered = None
 		self.update()
 
+	def set_picture_height(self, height : int) -> None:
+		self.picture_height = min(self.TALLEST, max(self.PICTURE_HEIGHT, height))
+		self.setMaximumHeight(self.sizeHint().height())
+		self.updateGeometry()
+
+	def sizeHint(self) -> QSize:
+		return QSize(200, self.RULER_HEIGHT + self.picture_height + 8)
+
 	def strip_rect(self) -> QRectF:
-		return QRectF(self.MARGIN, self.RULER_HEIGHT, max(1, self.width() - 2 * self.MARGIN), self.PICTURE_HEIGHT)
+		return QRectF(self.MARGIN, self.RULER_HEIGHT, max(1, self.width() - 2 * self.MARGIN), max(1, self.height() - self.RULER_HEIGHT - 8))
+
+	def strip_pixmap(self, rect : QRectF) -> QPixmap:
+		"""the pictures beside each other in their full height, as many as fit. a taller strip has fewer and larger ones"""
+		pictures, count = self.clip.pictures, self.clip.picture_count
+		ratio = self.devicePixelRatioF()
+		width, height = max(1, round(rect.width() * ratio)), max(1, round(rect.height() * ratio))
+		key = (self.clip, len(pictures), width, height)
+		if key != self.strip_key:
+			self.strip_key = key
+			self.strip = QPixmap(width, height)
+			self.strip.fill(Qt.GlobalColor.transparent)
+			first = pictures[min(pictures)]
+			# rounded up, so a little is cut at the sides and never at the top or bottom
+			cells = math.ceil(width / (height * first.width() / first.height()))
+			scaled : Dict[int, QPixmap] = {}
+			painter = QPainter(self.strip)
+			for cell in range(cells):
+				wanted = int((cell + 0.5) * count / cells)
+				index = min(pictures, key = lambda number: abs(number - wanted))
+				if index not in scaled:
+					scaled[index] = pictures[index].scaledToHeight(height, Qt.TransformationMode.SmoothTransformation)
+				left, right = round(cell * width / cells), round((cell + 1) * width / cells)
+				picture = scaled[index]
+				painter.drawPixmap(left, 0, picture, max(0, (picture.width() - (right - left)) // 2), 0, right - left, height)
+			painter.end()
+			self.strip.setDevicePixelRatio(ratio)
+		return self.strip
 
 	def x_of(self, frame : float) -> float:
 		rect = self.strip_rect()
@@ -379,9 +488,8 @@ class TrimTimeline(QWidget):
 		cuts = self.clip.cuts
 		painter.save()
 		painter.setClipPath(outline)
-		width = rect.width() / VideoScan.PICTURES
-		for index, pixmap in self.clip.pictures.items():
-			paint_cover(painter, QRectF(rect.left() + index * width, rect.top(), width + 1, rect.height()), pixmap)
+		if self.clip.pictures:
+			painter.drawPixmap(rect.topLeft(), self.strip_pixmap(rect))
 		shade = QColor(0, 0, 0, 175) if dark else QColor(255, 255, 255, 185)
 		first, last = self.x_of(cuts.marks[0]), self.x_of(cuts.marks[-1])
 		painter.fillRect(QRectF(rect.left(), rect.top(), first - rect.left(), rect.height()), shade)
@@ -448,6 +556,24 @@ def paint_cover(painter : QPainter, area : QRectF, pixmap : QPixmap) -> None:
 	part = QRectF(0, 0, area.width() / scale, area.height() / scale)
 	part.moveCenter(QPointF(pixmap.width() / 2, pixmap.height() / 2))
 	painter.drawPixmap(area, pixmap, part)
+
+
+class StripGrip(EdgeGrip):
+	"""the bar between the picture and what is below it, dragging it up makes the strip of pictures taller"""
+
+	def __init__(self, card : 'VideoCard') -> None:
+		super().__init__(card)
+		self.setFixedHeight(self.HEIGHT)
+		self.setToolTip('Drag up to make the film strip taller, double-click for its normal height')
+
+	def mousePressEvent(self, event) -> None:
+		if event.button() == Qt.MouseButton.LeftButton:
+			self.drag_offset = event.globalPosition().y() + self.card.timeline.strip_rect().height()
+			self.update()
+
+	def mouseMoveEvent(self, event) -> None:
+		if self.drag_offset is not None:
+			self.dragged.emit(round(self.drag_offset - event.globalPosition().y()))
 
 
 class ClipRow(QWidget):
@@ -998,7 +1124,35 @@ class VideoCard(SimpleCardWidget):
 		self.preview.installEventFilter(self)
 		self.crop_overlay = CropOverlay(self.preview)
 		self.draw_overlay = DrawOverlay(page, self.preview)
-		layout.addWidget(self.preview, 1)
+		self.grip = StripGrip(self)
+		self.grip.dragged.connect(self.resize_strip)
+		self.grip.released.connect(self.keep_strip_height)
+		self.grip.reset.connect(self.reset_strip)
+		column = QVBoxLayout()
+		column.setSpacing(0)
+		column.addWidget(self.preview, 1)
+		column.addWidget(self.grip)
+		layout.addLayout(column, 1)
+
+		# in the middle under the picture
+		row = QHBoxLayout()
+		row.setSpacing(6)
+		self.back_button = tool_button(FluentIcon.LEFT_ARROW, 'Previous frame (Left arrow)', self)
+		self.back_button.clicked.connect(lambda: self.step(-1))
+		self.play_button = tool_button(FluentIcon.PLAY_SOLID, 'Play what is kept (Space). Fades between clips, music, steadying, sharpening, cleaned up sound and the sound of an original are only in the saved video', self)
+		self.play_button.clicked.connect(self.toggle_play)
+		self.next_button = tool_button(FluentIcon.RIGHT_ARROW, 'Next frame (Right arrow)', self)
+		self.next_button.clicked.connect(lambda: self.step(1))
+		self.mute_button = tool_button(FluentIcon.VOLUME, '', self)
+		self.mute_button.clicked.connect(self.toggle_mute)
+		# as much room on the left as the sound button takes on the right, so Play stays in the middle
+		row.addSpacing(self.mute_button.sizeHint().width() + row.spacing())
+		row.addStretch(1)
+		for button in [ self.back_button, self.play_button, self.next_button ]:
+			row.addWidget(button)
+		row.addStretch(1)
+		row.addWidget(self.mute_button)
+		layout.addLayout(row)
 
 		self.clip_row = ClipRow(self)
 		self.clip_scroll = SingleDirectionScrollArea(self, Qt.Orientation.Horizontal)
@@ -1011,21 +1165,16 @@ class VideoCard(SimpleCardWidget):
 		self.timeline = TrimTimeline(self)
 		self.timeline.seeked.connect(self.seek)
 		self.timeline.trimmed.connect(self.on_trimmed)
+		self.timeline.set_picture_height(int(page.session.config.get('editor_strip_height') or TrimTimeline.PICTURE_HEIGHT))
 		layout.addWidget(self.timeline)
 
-		# the player buttons and the cut buttons, beside each other or in a narrow window one below the other
+		# the cut buttons on the left and the frame on the right, beside each other or in a narrow window one below the other
 		self.button_rows = QBoxLayout(QBoxLayout.Direction.LeftToRight)
 		self.button_rows.setSpacing(6)
 		row = QHBoxLayout()
 		row.setSpacing(6)
-		self.back_button = tool_button(FluentIcon.LEFT_ARROW, 'Previous frame (Left arrow)', self)
-		self.back_button.clicked.connect(lambda: self.step(-1))
-		self.play_button = tool_button(FluentIcon.PLAY_SOLID, 'Play what is kept (Space). Fades between clips, music, steadying, sharpening, cleaned up sound and the sound of an original are only in the saved video', self)
-		self.play_button.clicked.connect(self.toggle_play)
-		self.next_button = tool_button(FluentIcon.RIGHT_ARROW, 'Next frame (Right arrow)', self)
-		self.next_button.clicked.connect(lambda: self.step(1))
-		self.mute_button = tool_button(FluentIcon.VOLUME, '', self)
-		self.mute_button.clicked.connect(self.toggle_mute)
+		self.frame_button = PushButton(FluentIcon.CAMERA, 'Save Frame', self)
+		self.frame_button.clicked.connect(page.save_frame)
 		self.time_label = CaptionLabel('', self)
 		self.split_button = PushButton(FluentIcon.CUT, 'Split Here', self)
 		self.split_button.setToolTip('Split the part at this frame, so one side can be cut out (S)')
@@ -1040,23 +1189,24 @@ class VideoCard(SimpleCardWidget):
 		self.end_button = PushButton('Set End', self)
 		self.end_button.setToolTip('End the kept part with this frame (O)')
 		self.end_button.clicked.connect(self.set_end)
-		for button in [ self.split_button, self.cut_button, self.start_button, self.end_button ]:
+		for button in [ self.frame_button, self.split_button, self.cut_button, self.start_button, self.end_button ]:
 			button.installEventFilter(DisabledToolTipFilter(button))
 		self.reset_button = tool_button(FluentIcon.CANCEL, 'Keep the whole clip again', self)
 		self.reset_button.clicked.connect(self.reset_cuts)
-		for button in [ self.back_button, self.play_button, self.next_button, self.mute_button ]:
-			row.addWidget(button)
-		row.addWidget(self.time_label)
-		row.addStretch(1)
-		self.button_rows.addLayout(row, 1)
-		row = QHBoxLayout()
-		row.setSpacing(6)
-		row.addStretch(1)
 		row.addWidget(self.split_button)
 		row.addWidget(self.cut_button)
 		row.addSpacing(8)
 		for button in [ self.start_button, self.end_button, self.reset_button ]:
 			row.addWidget(button)
+		row.addStretch(1)
+		self.button_rows.addLayout(row, 1)
+		row = QHBoxLayout()
+		row.setSpacing(6)
+		row.addStretch(1)
+		# the button is last, so it stays put while the time gets longer
+		row.addWidget(self.time_label)
+		row.addSpacing(4)
+		row.addWidget(self.frame_button)
 		self.button_rows.addLayout(row)
 		layout.addLayout(self.button_rows)
 		self.keep_label = CaptionLabel('', self)
@@ -1075,6 +1225,18 @@ class VideoCard(SimpleCardWidget):
 	def resizeEvent(self, event) -> None:
 		super().resizeEvent(event)
 		self.button_rows.setDirection(QBoxLayout.Direction.LeftToRight if self.width() >= self.WIDE else QBoxLayout.Direction.TopToBottom)
+
+	def resize_strip(self, height : int) -> None:
+		# the picture above keeps its least height
+		room = int(self.timeline.strip_rect().height()) + self.preview.height() - self.preview.minimumHeight()
+		self.timeline.set_picture_height(min(height, room))
+
+	def keep_strip_height(self) -> None:
+		self.page.session.config.set('editor_strip_height', self.timeline.picture_height)
+
+	def reset_strip(self) -> None:
+		self.timeline.set_picture_height(TrimTimeline.PICTURE_HEIGHT)
+		self.keep_strip_height()
 
 	def on_preview_clicked(self) -> None:
 		if self.clip:
@@ -2319,6 +2481,13 @@ class EditorPage(QWidget):
 		self.last_output = ''
 		self.last_job : Dict[str, Any] = {}
 		self.studio_after = False
+		# what is worked on is kept a moment after each change, and opened again when the page is first shown
+		self.work_state = 'waiting'
+		self.kept_work : Dict[str, Any] = {}
+		self.work_timer = QTimer(self)
+		self.work_timer.setSingleShot(True)
+		self.work_timer.setInterval(1000)
+		self.work_timer.timeout.connect(self.keep_work)
 		# clicks on the page give it the keyboard, so Space and the arrows reach the player and not a text box
 		self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
 
@@ -2535,12 +2704,12 @@ class EditorPage(QWidget):
 			for (kind, path, run), copy in zip(wanted, copies):
 				clip = open_still(path, copy, run) if kind == 'still' else open_run(run, self.session.config.get('editor_run_fps') or RUN_RATE) if kind == 'run' else open_clip(copy) if media_kind(copy) != 'image' else None
 				if clip:
+					clip.source = path
 					added.append(clip)
 					self.session.config.set('last_editor_folder', os.path.dirname(path))
 				else:
 					self.session.notify.emit('error', 'Could not open the %s' % ('video' if kind == 'video' else 'image'), '%s holds no %s that can be read.' % (os.path.basename(path), 'video' if kind == 'video' else 'image'))
-			if added:
-				then(added)
+			then(added)
 
 		if not wanted:
 			return
@@ -2553,6 +2722,8 @@ class EditorPage(QWidget):
 			open_all(prepare())
 
 	def add_clips(self, added : List[Clip]) -> None:
+		if not added:
+			return
 		if not self.clips:
 			# a typed name belongs to the videos before
 			self.name_edit.clear()
@@ -2581,7 +2752,7 @@ class EditorPage(QWidget):
 
 		def replace(added : List[Clip]) -> None:
 			old = [ one for one in self.clips if one.run is run ]
-			if not old:
+			if not old or not added:
 				return
 			place = self.clips.index(old[0])
 			self.clips = [ one for one in self.clips if one not in old ]
@@ -2594,6 +2765,130 @@ class EditorPage(QWidget):
 				self.close_clip(one)
 
 		self.open_wanted([ ('run', run[0], run) ] if use == 'video' else [ ('still', path, run) for path in run ], replace)
+
+	# what was worked on when StudioFF closed
+
+	def current_work(self) -> Dict[str, Any]:
+		clips, items, panel = self.clips, self.items, self.edit_panel
+		if not clips:
+			return {}
+		kept_items = []
+		for item in items:
+			kept = { name: getattr(item, name) for name in [ 'kind', 'text', 'path', 'x', 'y', 'size', 'color', 'back', 'shows' ] }
+			kept_items.append(dict(kept, clip = clips.index(item.clip) if item.clip in clips else -1))
+		return\
+		{
+			'clips': [ clip.work() for clip in clips ],
+			'shown': clips.index(self.video_card.clip) if self.video_card.clip in clips else 0,
+			'items': kept_items,
+			'item': items.index(self.item) if self.item in items else -1,
+			'mix': panel.mix(),
+			'all_clips': panel.all_line.value(),
+			'all_images': panel.image_lines['all'].value(),
+			'name': self.name_edit.text()
+		}
+
+	def keep_work(self) -> None:
+		# work whose files were all gone stays until something else is opened, its drive may only be off
+		if self.work_state not in [ 'ready', 'gone' ] or self.work_state == 'gone' and not self.clips:
+			return
+		self.work_state = 'ready'
+		work = self.current_work()
+		if work == self.kept_work:
+			return
+		without_playhead = lambda one: dict(one, shown = 0, clips = [ dict(clip, position = 0) for clip in one.get('clips') or [] ])
+		changed = without_playhead(work) != without_playhead(self.kept_work)
+		self.kept_work = work
+		self.session.config.set('editor_work', work)
+		if changed:
+			# written now too, so it is not lost when the pc or the app goes down
+			try:
+				self.session.config.save()
+			except OSError:
+				pass
+
+	def restore_work(self) -> None:
+		work = self.session.config.get('editor_work') or {}
+		stored = work.get('clips') or []
+		if not stored:
+			self.work_state = 'ready'
+			return
+		self.work_state = 'opening'
+
+		def look() -> List[Optional[List[str]]]:
+			# the numbered images of each clip, None for one whose file is gone. a drive that is off takes a while to say so
+			found : List[Optional[List[str]]] = []
+			for one in stored:
+				run = list_run(one.get('run')) if one.get('run') else []
+				found.append(None if not os.path.isfile(one.get('path')) or one.get('kind') == 'run' and not run else run)
+			return found
+
+		def open_found(found : List[Optional[List[str]]]) -> None:
+			there = [ (index, one, run) for index, (one, run) in enumerate(zip(stored, found)) if run is not None ]
+			# the images of one row share their list, by that Use As knows them
+			runs : Dict[Any, List[str]] = {}
+			wanted = [ (one.get('kind'), one.get('path'), runs.setdefault(tuple(one.get('run')), run) if run else []) for _, one, run in there ]
+			if wanted:
+				self.open_wanted(wanted, lambda added: self.put_back(work, there, added))
+			else:
+				self.put_back(work, there, [])
+
+		self.session.background.run(look, open_found, [ None ] * len(stored))
+
+	def put_back(self, work : Dict[str, Any], there : List[tuple], added : List[Clip]) -> None:
+		stored, panel = work.get('clips'), self.edit_panel
+		# which clip each stored one became, those that could not be opened are left out
+		clips : Dict[int, Clip] = {}
+		left = list(added)
+		for index, one, _ in there:
+			if left and left[0].source == one.get('path'):
+				clips[index] = left.pop(0)
+		gone = [ one.get('path') for index, one in enumerate(stored) if index not in clips ]
+		if not clips:
+			self.work_state = 'gone'
+			self.session.notify.emit('warning', 'The files from last time are gone', '%s and your edits come back when the files do. Open something else to start fresh.' % os.path.basename(gone[0]))
+			return
+		for index, clip in clips.items():
+			gone += clip.restore(stored[index])
+		first = not self.clips
+		self.clips = list(clips.values()) + self.clips
+		self.fit_lengths()
+		for index, clip in clips.items():
+			clip.position = min(max(0, int(stored[index].get('position') or 0)), clip.frames - 1)
+		if first:
+			mix = dict(SOUND, **work.get('mix'))
+			for name, line in panel.sound_lines.items():
+				line.set_value(mix.get(name))
+			if mix.get('music') and os.path.isfile(mix.get('music')):
+				panel.music_line.show_path(mix.get('music'))
+			elif mix.get('music'):
+				gone.append(mix.get('music'))
+			panel.all_line.set_value(work.get('all_clips'))
+			panel.image_lines['all'].set_value(work.get('all_images'))
+			self.name_edit.setText(work.get('name') or '')
+		for index, kept in enumerate(work.get('items')):
+			item = Item(kept.get('kind'), kept.get('text'), kept.get('path'))
+			if item.kind == 'logo' and not item.image:
+				gone.append(item.path)
+				continue
+			for name in [ 'x', 'y', 'size', 'color', 'back', 'shows' ]:
+				setattr(item, name, kept.get(name))
+			item.clip = clips.get(kept.get('clip'))
+			self.items.append(item)
+			if index == work.get('item'):
+				self.item = item
+		for clip in clips.values():
+			self.start_scan(clip)
+		self.work_state = 'ready'
+		shown = clips.get(work.get('shown')) or next(iter(clips.values()))
+		if first:
+			self.show_clip(shown)
+			self.pick_clip(self.clips.index(shown))
+		else:
+			self.refresh_all()
+		if gone:
+			names = os.path.basename(gone[0]) if len(gone) == 1 else '(%d) files' % len(gone)
+			self.session.notify.emit('warning', 'Not everything came back', '%s from last time cannot be found.' % names)
 
 	# what Studio made
 
@@ -2631,6 +2926,8 @@ class EditorPage(QWidget):
 		super().showEvent(event)
 		self.studio_result = self.find_studio_result()
 		self.edit_panel.refresh_side(self.video_card.clip)
+		if self.work_state == 'waiting':
+			self.restore_work()
 
 	def clear(self) -> None:
 		clips, self.clips = self.clips, []
@@ -2709,7 +3006,7 @@ class EditorPage(QWidget):
 		if clip.is_still():
 			frame = clip.reader.read(0)
 			small = to_pixmap(fit_frame(frame, max(1, round(clip.width * VideoScan.HEIGHT / clip.height)), VideoScan.HEIGHT))
-			clip.pictures = { index: small for index in range(VideoScan.PICTURES) }
+			clip.pictures = { 0: small }
 			return
 		scan = VideoScan(clip, self)
 		scan.streams_found.connect(lambda streams: self.on_streams_found(clip, streams))
@@ -2756,7 +3053,15 @@ class EditorPage(QWidget):
 			job['current'] = (self.clips.index(clip), clip.position)
 		return job
 
+	def frame_job(self) -> Dict[str, Any]:
+		clip = self.video_card.clip
+		options = { 'format': 'png', 'every': 'current', 'size': None }
+		return dict(self.job_clips(), kind = 'images', options = options, current = (self.clips.index(clip), clip.position))
+
 	def refresh_output(self) -> None:
+		# every change ends up here
+		if not self.work_timer.isActive():
+			self.work_timer.start()
 		running = self.exporter.is_running()
 		kind = self.save_panel.kind
 		options = self.save_panel.options()
@@ -2772,6 +3077,9 @@ class EditorPage(QWidget):
 		# the streams say whether the colors need converting, they are known a moment after the video opens
 		ready = loaded and all(clip.streams for clip in self.clips) and not silent
 		self.save_button.setEnabled(running or ready)
+		frame_button = self.video_card.frame_button
+		frame_button.setEnabled(loaded and bool(self.video_card.clip) and bool(self.video_card.clip.streams) and not running)
+		frame_button.setToolTip('Wait until the save that is running is done' if running else 'Save the frame shown here as a PNG in full size, with your edits, in the output folder (F)')
 		one_file = kind in [ 'video', 'animation' ] or kind == 'images' and options.get('every') == 'current'
 		self.studio_button.setEnabled(ready and one_file and not running)
 		self.studio_button.setToolTip('Save this and open it as the target on the Studio page' if one_file else 'Studio takes one video, animation or picture as its target' if kind == 'images' else 'Studio takes a video or a picture as its target')
@@ -2794,15 +3102,6 @@ class EditorPage(QWidget):
 			self.save(True)
 
 	def save(self, studio_after : bool) -> None:
-		folder = self.output_dir()
-		if not folder:
-			self.session.notify.emit('warning', 'No output folder', 'Choose where to save first.')
-			return
-		needed = [ path for clip in self.clips for path in (clip.run if clip.is_run() else [ clip.path ]) + ([ clip.sound_path ] if clip.sound_path else []) + ([ clip.side.path ] if clip.side else []) ]
-		gone = next((path for path in needed if not os.path.isfile(path)), '')
-		if gone:
-			self.session.notify.emit('error', 'A file is gone', '%s was moved or deleted.' % os.path.basename(gone))
-			return
 		music = self.edit_panel.music_line.path
 		if music and not os.path.isfile(music):
 			self.session.notify.emit('error', 'The music is gone', '%s was moved or deleted.' % os.path.basename(music))
@@ -2811,9 +3110,26 @@ class EditorPage(QWidget):
 			self.session.notify.emit('warning', 'Too many parts', 'One save can put together (%d) parts or images, and half as many side by side. Save the first half, then join it with the rest.' % MAX_PARTS)
 			return
 		self.video_card.pause()
-		job = self.current_job()
+		self.start_save(self.clips, self.current_job(), self.name_edit.text().strip(), studio_after)
+
+	def save_frame(self) -> None:
+		if self.video_card.frame_button.isEnabled():
+			self.video_card.pause()
+			# the typed name is for the video, a frame is named after its clip and number
+			self.start_save([ self.video_card.clip ], self.frame_job(), '')
+
+	def start_save(self, clips : List[Clip], job : Dict[str, Any], name : str, studio_after : bool = False) -> None:
+		folder = self.output_dir()
+		if not folder:
+			self.session.notify.emit('warning', 'No output folder', 'Choose where to save first.')
+			return
+		needed = [ path for clip in clips for path in (clip.run if clip.is_run() else [ clip.path ]) + ([ clip.sound_path ] if clip.sound_path else []) + ([ clip.side.path ] if clip.side else []) ]
+		gone = next((path for path in needed if not os.path.isfile(path)), '')
+		if gone:
+			self.session.notify.emit('error', 'A file is gone', '%s was moved or deleted.' % os.path.basename(gone))
+			return
 		self.studio_after = studio_after
-		output = output_path(job, os.path.abspath(folder), self.name_edit.text().strip())
+		output = output_path(job, os.path.abspath(folder), name)
 		self.set_status('Saving %s…' % os.path.basename(output))
 		self.time_label.setText('')
 		self.exporter.start(job, output)
@@ -2861,7 +3177,7 @@ class EditorPage(QWidget):
 
 	def keyPressEvent(self, event) -> None:
 		card = self.video_card
-		action = { Qt.Key.Key_Space: card.toggle_play, Qt.Key.Key_Left: lambda: card.step(-1), Qt.Key.Key_Right: lambda: card.step(1), Qt.Key.Key_I: card.set_start, Qt.Key.Key_O: card.set_end, Qt.Key.Key_S: card.split, Qt.Key.Key_Delete: card.cut_or_restore }.get(event.key())
+		action = { Qt.Key.Key_Space: card.toggle_play, Qt.Key.Key_Left: lambda: card.step(-1), Qt.Key.Key_Right: lambda: card.step(1), Qt.Key.Key_I: card.set_start, Qt.Key.Key_O: card.set_end, Qt.Key.Key_S: card.split, Qt.Key.Key_F: self.save_frame, Qt.Key.Key_Delete: card.cut_or_restore }.get(event.key())
 		if action and card.clip and not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
 			action()
 		else:
@@ -2872,6 +3188,8 @@ class EditorPage(QWidget):
 		self.video_card.pause()
 
 	def shutdown(self) -> None:
+		self.work_timer.stop()
+		self.keep_work()
 		self.exporter.stop(wait = True)
 		self.video_card.stop_player()
 		for scan in list(self.scans):

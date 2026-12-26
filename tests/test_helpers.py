@@ -623,6 +623,22 @@ class VideoExportTest(unittest.TestCase):
 			self.assertEqual([ self.number(frame[-10:, -10:]) for frame in frames ], [ 0, 1, 2, 3, 4, 20 ])
 			self.assertEqual([ self.number(frame[:10, :10]) for frame in frames ], [ 10, 11, 12, 13, 14, 30 ])
 
+	def test_side_by_side_after_the_original_ended(self) -> None:
+		# a part that starts after its end had no picture to go on with, and the save never finished
+		self.read_levels()
+		options = { 'format': 'mp4', 'quality': 'high', 'size': None, 'fps': None, 'sound': True, 'copy': False }
+		for late in [ self.FRAMES - 3, self.FRAMES - 1, self.FRAMES + 20 ]:
+			start = late * 1001 / 30000
+			side = { 'path': self.source, 'fps': 30000 / 1001, 'frames': self.FRAMES, 'width': 64, 'height': 48, 'hdr': False, 'start': start, 'layout': 'side', 'first': 'original', 'names': False }
+			job = { 'kind': 'video', 'options': options, 'clips': [ self.clip((0, 5), (20, 24), side = side, sound_file = self.source, sound_start = start) ] }
+			reader = cv2.VideoCapture(self.run_job(job, 'late %d.mp4' % late))
+			frames = [ reader.read()[1] for _ in range(9) ]
+			self.assertFalse(reader.read()[0])
+			reader.release()
+			self.assertEqual([ self.number(frame[-10:, -10:]) for frame in frames ], [ 0, 1, 2, 3, 4, 20, 21, 22, 23 ])
+			last = self.FRAMES - 1
+			self.assertEqual([ self.number(frame[:10, :10]) for frame in frames ], [ min(last, late + index) for index in range(5) ] + [ last ] * 4)
+
 	def test_steady_with_something_drawn(self) -> None:
 		# with colors ffmpeg picked itself this crashed it
 		self.read_levels()

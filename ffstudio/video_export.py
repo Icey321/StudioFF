@@ -94,6 +94,7 @@ EFFECTS = { 'speed': 1.0, 'smooth': False, 'pitch': True, 'steady': 'off', 'edge
 PICTURE = [ 'brightness', 'contrast', 'color', 'sharpen', 'grain', 'stripes' ]
 SHARPEN = { 'light': 'unsharp=5:5:0.6:5:5:0', 'strong': 'unsharp=5:5:1.2:5:5:0' }
 GRAIN = { 'light': 'hqdn3d=3', 'strong': 'hqdn3d=8' }
+SOUND_FILE = 'sound.mka'
 SUBTITLES = { 'how': 'picture', 'size': 'medium', 'place': 'bottom' }
 # the subtitle track each kind of video file can hold, avi holds none
 SUBTITLE_CODECS = { '.mp4': 'mov_text', '.mov': 'mov_text', '.mkv': 'srt', '.webm': 'webvtt' }
@@ -375,9 +376,18 @@ def still_filters(clip : Dict[str, Any], part : tuple, rate : str, fitting : Lis
 	return filters + fitting[1:]
 
 
+def original_is_over(clip : Dict[str, Any], part : tuple) -> bool:
+	"""whether the original beside a clip has ended before the part starts"""
+	side = clip.get('side')
+	return bool(side.get('frames')) and part[0] / clip.get('fps') + side.get('start', 0) > (side.get('frames') - 1.25) / side.get('fps')
+
+
 def original_input(clip : Dict[str, Any], part : tuple) -> List[str]:
-	"""the same stretch of time from the original beside a clip"""
+	"""the same stretch of time from the original beside a clip, its last moment when it is over by then"""
 	side, fps = clip.get('side'), clip.get('fps')
+	if original_is_over(clip, part):
+		start = max(0.0, side.get('frames') / side.get('fps') - 0.5)
+		return ([ '-ss', '%.6f' % start ] if start > 0 else []) + [ '-i', side.get('path') ]
 	start = part[0] / fps + side.get('start', 0)
 	return ([ '-ss', '%.6f' % (start - 0.25 / fps) ] if start > 0 else []) + [ '-t', '%.6f' % ((part[1] - part[0]) / fps + 1), '-i', side.get('path') ]
 
@@ -386,11 +396,14 @@ def side_graph(clip : Dict[str, Any], index : int, original : int, names : int, 
 	"""a part of a clip and of its original put together as [v index]. original and names are the numbers of their inputs"""
 	side = clip.get('side')
 	size = (clip.get('width'), clip.get('height'))
-	other = [ 'fps=%s' % rate ] + ([ TONEMAP ] if side.get('hdr') else []) + fit_filters({ 'width': side.get('width'), 'height': side.get('height') }, size, 'bars') + shape_filters(clip, index)
+	count = max(1, round((part[1] - part[0]) / clip.get('fps') * Fraction(rate)))
+	# its last picture over and over
+	last = [ 'reverse', 'loop=loop=-1:size=1', 'setpts=N/(%s)/TB' % rate, 'trim=end_frame=%d' % (count + 2) ] if original_is_over(clip, part) else []
+	other = last + [ 'fps=%s' % rate ] + ([ TONEMAP ] if side.get('hdr') else []) + fit_filters({ 'width': side.get('width'), 'height': side.get('height') }, size, 'bars') + shape_filters(clip, index)
 	# both go on with their last picture and the two together are cut to length, after a steady rate: ffmpeg gives what it puts
 	# side by side no length, which would lose the last frame. an original that is over sooner stays that way too
-	endless = [ 'setsar=1', 'tpad=stop_mode=clone:stop=-1' ]
-	count = max(1, round((part[1] - part[0]) / clip.get('fps') * Fraction(rate)))
+	# not without an end: with no picture at all to go on with, ffmpeg would never finish
+	endless = [ 'setsar=1', 'tpad=stop_mode=clone:stop=%d' % (count + 2) ]
 	pictures = [ (original, other + endless, 'o'), (index, filters + endless, 'r') ]
 	if side.get('first') == 'result':
 		pictures.reverse()
@@ -535,7 +548,9 @@ def build_graph(job : Dict[str, Any], size : tuple, fps : Optional[float], sound
 					source = first_extra + extra.count('-i')
 					begin = start / clip.get('fps') + clip.get('sound_start', 0)
 					extra.extend(([ '-ss', '%.6f' % begin ] if begin > 0 else []) + [ '-t', '%.6f' % seconds, '-vn', '-i', clip.get('sound_file') ])
-				graph.append('[%d:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=%.6f[a%d]' % (source, seconds, index))
+				# silence goes on where the sound is over. apad would wait forever for a sound that ended before the part starts
+				silence(seconds, 'm%d' % index)
+				graph.append('[%d:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo[n%d];[n%d][m%d]concat=n=2:v=0:a=1,atrim=duration=%.6f[a%d]' % (source, index, index, index, seconds, index))
 				sound_names += '[a%d]' % index
 			index += 1
 		count = len(clip.get('parts'))
@@ -618,8 +633,15 @@ def write_files(job : Dict[str, Any], folder : str) -> None:
 		write_ass(os.path.join(folder, 'subtitles.ass'), cues, size, look.get('size'), look.get('place'))
 
 
+def makes_sound_apart(job : Dict[str, Any]) -> bool:
+	"""whether a video's sound is made in a run before the picture. with several files for both in one run ffmpeg can wait for
+	itself and never finish"""
+	options = job.get('options')
+	return job.get('kind') == 'video' and bool(options.get('sound')) and not options.get('copy') and has_sound(job) and not is_direct(job, True)
+
+
 def needs_folder(job : Dict[str, Any]) -> bool:
-	return job.get('kind') != 'audio' and (is_drawn_on(job) or any(effect(clip, 'steady') != 'off' or has_names(clip) for clip in job.get('clips')))
+	return job.get('kind') != 'audio' and (makes_sound_apart(job) or is_drawn_on(job) or any(effect(clip, 'steady') != 'off' or has_names(clip) for clip in job.get('clips')))
 
 
 def as_still(job : Dict[str, Any]) -> Dict[str, Any]:
@@ -742,12 +764,20 @@ def video_commands(job : Dict[str, Any], target : str) -> List[List[str]]:
 		return [ job_inputs(job) + [ '-map', '0:v:0' ] + ([ '-map', '0:a:0' ] if sound else [ '-an' ]) + [ '-c', 'copy', target ] ]
 	_, codec, quality_flag, qualities, video_args, audio_args = VIDEO_FORMATS[options.get('format')]
 	quality = [ quality_flag, str(qualities[QUALITIES.index(options.get('quality'))]) ]
-	extra, graph = build_graph(job, output_size(job), options.get('fps'), sound)
+	steps = []
+	sound_args = [ '-map', '[a]' ] if sound else []
+	apart = makes_sound_apart(job)
+	extra, graph = build_graph(job, output_size(job), options.get('fps'), sound and not apart)
+	if apart:
+		sound_extra, sound_graph = build_graph(job, output_size(job), options.get('fps'), True, False)
+		steps = [ job_inputs(job) + sound_extra + [ '-filter_complex', sound_graph, '-map', '[a]', '-c:a', 'flac', '-sample_fmt', 's32', SOUND_FILE ] ]
+		sound_args = [ '-map', '%d:a:0' % (job_inputs(job) + extra).count('-i') ]
+		extra = extra + [ '-i', SOUND_FILE ]
 	track = []
 	if has_track(job):
 		track = [ '-map', '%d:s:0' % (job_inputs(job) + extra).count('-i'), '-c:s', SUBTITLE_CODECS[output_extension(job)] ]
 		extra = extra + [ '-i', 'subtitles.srt' ]
-	return steady_commands(job, options.get('fps'), sound) + [ job_inputs(job) + extra + [ '-filter_complex', graph, '-map', '[v]' ] + ([ '-map', '[a]' ] if sound else []) + track + [ '-c:v', codec ] + quality + video_args + (audio_args if sound else []) + [ target ] ]
+	return steady_commands(job, options.get('fps'), sound and not apart) + steps + [ job_inputs(job) + extra + [ '-filter_complex', graph, '-map', '[v]' ] + sound_args + track + [ '-c:v', codec ] + quality + video_args + (audio_args if sound else []) + [ target ] ]
 
 
 def animation_commands(job : Dict[str, Any], target : str) -> List[List[str]]:
@@ -807,7 +837,7 @@ class Exporter(QObject):
 		self.step = 0
 		self.output = ''
 		self.part = ''
-		# a folder of its own for the texts, the subtitles and what ffmpeg finds out about the camera, '' when it is not needed
+		# a folder of its own for the texts, the subtitles, the sound and what ffmpeg finds out about the camera, '' when it is not needed
 		self.folder = ''
 		self.errors = b''
 		self.buffer = b''

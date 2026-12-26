@@ -118,6 +118,23 @@ def is_even_run(run : List[str]) -> bool:
 		return False
 
 
+def run_ends(run : List[str]) -> List[str]:
+	"""the first and last of a run, list_run() finds the ones in between"""
+	return [ run[0], run[-1] ]
+
+
+def list_run(ends : List[str]) -> List[str]:
+	"""the run between its first and last image, nothing when one of them is gone"""
+	before, first, ext = split_number(ends[0])
+	last = split_number(ends[1])[1]
+	run = [ before + (str(number).zfill(len(first)) if len(first) == len(last) else str(number)) + ext for number in range(int(first), int(last) + 1) ]
+	try:
+		there = { name.lower() for name in os.listdir(os.path.dirname(ends[0])) }
+	except OSError:
+		return []
+	return run if all(os.path.basename(path).lower() in there for path in run) else []
+
+
 def run_pattern(run : List[str]) -> Tuple[str, int]:
 	"""the name ffmpeg finds a run's files with, and the first number"""
 	before, number, ext = split_number(run[0])
