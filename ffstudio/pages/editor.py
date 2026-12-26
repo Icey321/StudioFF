@@ -9,7 +9,7 @@ import numpy
 from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QBoxLayout, QFileDialog, QGridLayout, QHBoxLayout, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CaptionLabel, ComboBox, FluentIcon, IconWidget, IndeterminateProgressBar, LineEdit, PrimaryPushButton, ProgressBar, PushButton, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, Slider, SwitchButton, ToolTipFilter, isDarkTheme, themeColor
+from qfluentwidgets import Action, BodyLabel, CaptionLabel, ComboBox, FluentIcon, IconWidget, IndeterminateProgressBar, LineEdit, PrimaryPushButton, ProgressBar, PushButton, RoundMenu, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, Slider, SwitchButton, ToolTipFilter, isDarkTheme, themeColor
 
 from ffstudio.media import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, VideoReader, format_length, format_seconds, is_animated_webp, media_kind, needs_conversion, to_pixmap, usable_path
 from ffstudio.pages.studio import EdgeGrip, StudioPage, card_header, elastic, tool_button
@@ -139,6 +139,7 @@ class Clip:
 			'side': { 'path': self.side.path, 'start': self.side.start } if self.side else None,
 			'marks': list(self.cuts.marks),
 			'kept': list(self.cuts.kept),
+			'closed': sorted(self.cuts.closed),
 			'edit': { name: getattr(self.edit, name) for name in [ 'rotate', 'flip_h', 'flip_v', 'shape', 'box' ] },
 			'effects': dict(self.effects),
 			'subtitles': self.subtitles,
@@ -176,6 +177,7 @@ class Clip:
 		# a file that was made again with another length starts whole
 		if not self.is_still() and work.get('frames') == self.frames:
 			self.cuts.marks, self.cuts.kept = list(work.get('marks')), list(work.get('kept'))
+			self.cuts.closed = set(work.get('closed') or [])
 		return gone
 
 	def own_job(self) -> Dict[str, Any]:
@@ -336,9 +338,12 @@ class TrimTimeline(QWidget):
 	"""the clip as a strip of pictures under a ruler with its times, its kept parts framed, the cut out ones striped, and the
 	playhead over it
 
-	the part the playhead is in is the one the buttons work on, a click on a part moves the playhead there"""
+	the part the playhead is in is the one the buttons work on, a click on a part moves the playhead there. once something is cut
+	out, a part can be dragged against its neighbor to close the gap between them"""
 	seeked = Signal(int)
 	trimmed = Signal()
+	# the first frame after the split
+	split_removed = Signal(int)
 	# the strip's own height and how tall it can be dragged
 	PICTURE_HEIGHT = 58
 	TALLEST = 320
@@ -361,13 +366,20 @@ class TrimTimeline(QWidget):
 		self.strip_key : Any = None
 		self.setMouseTracking(True)
 		self.clip : Optional[Clip] = None
-		# the number of the mark the mouse drags or is over, 'seek' for the playhead, None for nothing
+		# the number of the mark the mouse drags or is over, 'seek' for the playhead, 'piece' for a part, None for nothing
 		self.dragging : Any = None
 		self.hovered : Any = None
+		# where a part was pressed, then the gap it is dragged over, how many of its frames that hides, and how many
+		# frames everything moved to the right
+		self.pressed_x = 0.0
+		self.gap : Optional[Tuple[int, int]] = None
+		self.gap_hidden = 0.0
+		self.gap_shift = 0.0
 
 	def load(self, clip : Optional[Clip]) -> None:
 		self.clip = clip
-		self.dragging = self.hovered = None
+		self.dragging = self.hovered = self.gap = None
+		self.gap_shift = 0.0
 		self.update()
 
 	def set_picture_height(self, height : int) -> None:
@@ -408,13 +420,44 @@ class TrimTimeline(QWidget):
 			self.strip.setDevicePixelRatio(ratio)
 		return self.strip
 
+	def frame_width(self) -> float:
+		return self.strip_rect().width() / max(1, self.clip.frames)
+
+	def hidden(self) -> List[Tuple[float, float]]:
+		"""the frames that take no room: those of closed gaps, and of the gap a part is dragged over as many as it covers"""
+		hidden : List[Tuple[float, float]] = [ gap for gap in self.clip.cuts.closed_gaps() if gap != self.gap ]
+		if self.gap:
+			hidden.append((self.gap[1] - self.gap_hidden, self.gap[1]))
+		return sorted(hidden)
+
 	def x_of(self, frame : float) -> float:
-		rect = self.strip_rect()
-		return rect.left() + rect.width() * frame / max(1, self.clip.frames)
+		shown = frame - sum(min(frame, end) - start for start, end in self.hidden() if start < frame)
+		return self.strip_rect().left() + self.frame_width() * (shown + self.gap_shift)
 
 	def frame_at(self, x : float) -> int:
-		rect = self.strip_rect()
-		return min(self.clip.frames, max(0, round((x - rect.left()) / rect.width() * self.clip.frames)))
+		frame = (x - self.strip_rect().left()) / self.frame_width()
+		for start, end in self.hidden():
+			if frame >= start:
+				frame += end - start
+		return min(self.clip.frames, max(0, round(frame)))
+
+	def gap_beside(self, frame : int, before : bool, closed : bool) -> Optional[Tuple[int, int]]:
+		"""the nearest open or closed gap on one side of a frame"""
+		cuts = self.clip.cuts
+		gaps = [ gap for gap in cuts.gaps() if (gap in cuts.closed_gaps()) == closed and (gap[1] <= frame if before else gap[0] > frame) ]
+		return (gaps[-1] if before else gaps[0]) if gaps else None
+
+	def seam_at(self, x : float, y : float) -> Optional[Tuple[int, int]]:
+		"""the closed gap whose line is there"""
+		if not self.clip or y < self.RULER_HEIGHT - 2:
+			return None
+		return next((gap for gap in self.clip.cuts.closed_gaps() if abs(self.x_of(gap[0]) - x) <= 6), None)
+
+	def shown_marks(self) -> List[int]:
+		"""the numbers of the marks that can be dragged, a closed gap has none"""
+		cuts = self.clip.cuts
+		hidden = { mark for gap in cuts.closed_gaps() for mark in gap }
+		return [ index for index, mark in enumerate(cuts.marks) if mark not in hidden ]
 
 	def grip_rect(self, index : int) -> QRectF:
 		"""where a mark is caught: beside the kept part it belongs to, or a thin line between two kept parts"""
@@ -428,14 +471,18 @@ class TrimTimeline(QWidget):
 
 	def ruler_marks(self) -> List[Tuple[float, str]]:
 		"""where the ruler's marks are, and the time of the large ones"""
-		seconds = self.clip.frames / self.clip.fps
-		width = self.strip_rect().width()
+		cuts = self.clip.cuts
+		# with a gap closed the times are those of the finished video, from its first frame to its last
+		joined = bool(cuts.closed_gaps())
+		first = cuts.marks[0] if joined else 0
+		seconds = (cuts.shown_frame(cuts.marks[-1]) if joined else self.clip.frames) / self.clip.fps
+		width = self.frame_width() * seconds * self.clip.fps
 		step, parts = next((choice for choice in self.STEPS if width * choice[0] / seconds >= self.LABEL_ROOM), self.STEPS[-1])
 		marks = []
 		for number in range(int(seconds * parts / step + 0.001) + 1):
 			moment = number * step / parts
 			text = '' if number % parts else format_length(moment) if step >= 1 else format_position(moment)[:-1]
-			marks.append((self.x_of(moment * self.clip.fps), text))
+			marks.append((self.strip_rect().left() + self.frame_width() * (first + moment * self.clip.fps), text))
 		return marks
 
 	def part_at(self, x : float, y : float) -> Any:
@@ -444,11 +491,64 @@ class TrimTimeline(QWidget):
 		# the ruler only moves the playhead, and an image has no part to cut
 		if y < self.RULER_HEIGHT - 2 or self.clip.is_still():
 			return 'seek'
-		grips = [ (abs(self.grip_rect(index).center().x() - x), index) for index in range(len(self.clip.cuts.marks)) if self.grip_rect(index).adjusted(-2, 0, 2, 0).left() <= x <= self.grip_rect(index).adjusted(-2, 0, 2, 0).right() ]
-		return min(grips)[1] if grips else 'seek'
+		grips = [ (abs(self.grip_rect(index).center().x() - x), index) for index in self.shown_marks() if self.grip_rect(index).adjusted(-2, 0, 2, 0).left() <= x <= self.grip_rect(index).adjusted(-2, 0, 2, 0).right() ]
+		if grips:
+			return min(grips)[1]
+		cuts = self.clip.cuts
+		index = cuts.piece_at(self.frame_at(x))
+		return 'piece' if index >= 0 and cuts.kept[index] and cuts.gaps() else 'seek'
+
+	def drag_piece(self, x : float) -> None:
+		"""moves a part over the gap on that side, or away from the one closed before it"""
+		moved = x - self.pressed_x
+		if self.gap is None and abs(moved) <= 8:
+			return
+		self.gap, self.gap_hidden, self.gap_shift = None, 0.0, 0.0
+		frame, frames = self.frame_at(self.pressed_x), abs(moved) / self.frame_width()
+		gap = self.gap_beside(frame, moved < 0, False)
+		if gap:
+			self.gap_hidden = min(frames, gap[1] - gap[0])
+			self.gap_shift = self.gap_hidden if moved > 0 else 0.0
+		elif moved > 0:
+			gap = self.gap_beside(frame, True, True)
+			if gap:
+				self.gap_hidden = max(0.0, gap[1] - gap[0] - frames)
+		self.gap = gap
+		self.setCursor(Qt.CursorShape.ClosedHandCursor)
+		self.update()
+
+	def drop_piece(self, x : float) -> None:
+		gap, hidden = self.gap, self.gap_hidden
+		self.gap, self.gap_shift = None, 0.0
+		if not gap:
+			# a click, or a part with no gap on that side
+			if abs(x - self.pressed_x) <= 8:
+				self.seeked.emit(min(self.frame_at(x), self.clip.frames - 1))
+			return
+		cuts = self.clip.cuts
+		# a third of the gap is enough, or a hand's width of a long one
+		enough = min((gap[1] - gap[0]) / 3, 40 / self.frame_width())
+		if gap not in cuts.closed_gaps():
+			if hidden >= enough:
+				self.close_gap(gap)
+		elif gap[1] - gap[0] - hidden >= enough:
+			self.open_gap(gap)
+
+	def close_gap(self, gap : Tuple[int, int]) -> None:
+		self.clip.cuts.close_gap(gap)
+		if gap[0] <= self.clip.position < gap[1]:
+			self.seeked.emit(gap[1])
+		self.trimmed.emit()
+
+	def open_gap(self, gap : Tuple[int, int]) -> None:
+		self.clip.cuts.open_gap(gap)
+		self.trimmed.emit()
 
 	def drag_to(self, x : float) -> None:
 		cuts = self.clip.cuts
+		if self.dragging == 'piece':
+			self.drag_piece(x)
+			return
 		if self.dragging == 'seek':
 			self.seeked.emit(min(self.frame_at(x), self.clip.frames - 1))
 			return
@@ -463,6 +563,7 @@ class TrimTimeline(QWidget):
 	def mousePressEvent(self, event) -> None:
 		if event.button() == Qt.MouseButton.LeftButton and self.clip:
 			self.dragging = self.part_at(event.position().x(), event.position().y())
+			self.pressed_x = event.position().x()
 			if self.dragging == 'seek':
 				self.drag_to(event.position().x())
 			self.update()
@@ -474,11 +575,16 @@ class TrimTimeline(QWidget):
 			self.drag_to(event.position().x())
 			return
 		self.hovered = self.part_at(event.position().x(), event.position().y())
-		self.setCursor(Qt.CursorShape.ArrowCursor if self.hovered is None else Qt.CursorShape.PointingHandCursor if self.hovered == 'seek' else Qt.CursorShape.SizeHorCursor)
+		self.setCursor(Qt.CursorShape.ArrowCursor if self.hovered is None else Qt.CursorShape.PointingHandCursor if self.hovered == 'seek' else Qt.CursorShape.OpenHandCursor if self.hovered == 'piece' else Qt.CursorShape.SizeHorCursor)
 		self.update()
 
 	def mouseReleaseEvent(self, event) -> None:
-		if self.dragging not in [ None, 'seek' ]:
+		if self.dragging == 'piece':
+			if event.button() != Qt.MouseButton.LeftButton:
+				return
+			self.drop_piece(event.position().x())
+			self.setCursor(Qt.CursorShape.OpenHandCursor)
+		elif self.dragging not in [ None, 'seek' ]:
 			self.clip.cuts.tidy()
 			self.trimmed.emit()
 		self.dragging = self.hovered = None
@@ -488,13 +594,36 @@ class TrimTimeline(QWidget):
 		self.hovered = None
 		self.update()
 
+	def contextMenuEvent(self, event) -> None:
+		"""a split can be removed right where it is, and a closed gap opened again"""
+		if self.dragging is not None:
+			return
+		gap = self.seam_at(event.pos().x(), event.pos().y())
+		if gap:
+			menu = RoundMenu(parent = self)
+			menu.addAction(Action(FluentIcon.VIEW, 'Show Cut Out Part', triggered = lambda: self.open_gap(gap)))
+			menu.exec(event.globalPos())
+			return
+		part = self.part_at(event.pos().x(), event.pos().y())
+		if part in [ None, 'seek', 'piece' ] or not self.clip.cuts.is_split(self.clip.cuts.marks[part]):
+			return
+		frame = self.clip.cuts.marks[part]
+		menu = RoundMenu(parent = self)
+		menu.addAction(Action(FluentIcon.REMOVE, 'Remove Split', triggered = lambda: self.split_removed.emit(frame)))
+		menu.exec(event.globalPos())
+
 	def paintEvent(self, event) -> None:
 		painter = QPainter(self)
 		painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
 		rect = self.strip_rect()
 		dark = isDarkTheme()
 		outline = QPainterPath()
-		outline.addRoundedRect(rect, 5, 5)
+		if self.clip:
+			# shorter with a gap closed
+			left, right = self.x_of(0), self.x_of(self.clip.frames)
+			outline.addRoundedRect(QRectF(left, rect.top(), right - left, rect.height()), 5, 5)
+		else:
+			outline.addRoundedRect(rect, 5, 5)
 		painter.fillPath(outline, QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 18))
 		if not self.clip:
 			return
@@ -511,14 +640,15 @@ class TrimTimeline(QWidget):
 		painter.save()
 		painter.setClipPath(outline)
 		if self.clip.pictures:
-			painter.drawPixmap(rect.topLeft(), self.strip_pixmap(rect))
+			self.paint_pictures(painter, rect)
 		shade = QColor(0, 0, 0, 175) if dark else QColor(255, 255, 255, 185)
 		first, last = self.x_of(cuts.marks[0]), self.x_of(cuts.marks[-1])
-		painter.fillRect(QRectF(rect.left(), rect.top(), first - rect.left(), rect.height()), shade)
-		painter.fillRect(QRectF(last, rect.top(), rect.right() - last, rect.height()), shade)
+		painter.fillRect(QRectF(left, rect.top(), first - left, rect.height()), shade)
+		painter.fillRect(QRectF(last, rect.top(), right - last, rect.height()), shade)
 		for index, kept in enumerate(cuts.kept):
-			if not kept:
-				self.paint_cut(painter, QRectF(self.x_of(cuts.marks[index]), rect.top(), self.x_of(cuts.marks[index + 1]) - self.x_of(cuts.marks[index]), rect.height()), shade, dark)
+			start, end = self.x_of(cuts.marks[index]), self.x_of(cuts.marks[index + 1])
+			if not kept and end - start > 0.5:
+				self.paint_cut(painter, QRectF(start, rect.top(), end - start, rect.height()), shade, dark)
 		painter.restore()
 
 		current = cuts.piece_at(self.clip.position)
@@ -531,7 +661,11 @@ class TrimTimeline(QWidget):
 				painter.setPen(QPen(accent if single or index == current else quiet, 3))
 				painter.drawLine(QPointF(start, rect.top()), QPointF(end, rect.top()))
 				painter.drawLine(QPointF(start, rect.bottom()), QPointF(end, rect.bottom()))
-		for index in range(0 if self.clip.is_still() else len(cuts.marks)):
+		for start, end in cuts.closed_gaps():
+			if (start, end) != self.gap:
+				painter.setPen(QPen(QColor(255, 255, 255) if dark else QColor(30, 30, 30), 2, Qt.PenStyle.DashLine))
+				painter.drawLine(QPointF(self.x_of(start), rect.top()), QPointF(self.x_of(start), rect.bottom()))
+		for index in [] if self.clip.is_still() else self.shown_marks():
 			grip = self.grip_rect(index)
 			active = single or current >= 0 and cuts.kept[current] and index in [ current, current + 1 ]
 			color = accent if active else quiet
@@ -549,6 +683,17 @@ class TrimTimeline(QWidget):
 		painter.setPen(Qt.PenStyle.NoPen)
 		painter.setBrush(line)
 		painter.drawEllipse(QPointF(x, rect.top() - 5), 5, 5)
+
+	def paint_pictures(self, painter : QPainter, rect : QRectF) -> None:
+		"""the strip of pictures without the frames that are hidden"""
+		strip = self.strip_pixmap(rect)
+		scale = strip.width() / max(1, self.clip.frames)
+		edges = sorted({ 0.0, float(self.clip.frames), *(float(edge) for part in self.hidden() for edge in part), *([ float(self.gap[0]) ] if self.gap else []) })
+		for start, end in zip(edges, edges[1:]):
+			if not any(first <= start and end <= last for first, last in self.hidden()):
+				# the part after a gap starts where the gap ends
+				left = self.x_of(end) - self.frame_width() * (end - start)
+				painter.drawPixmap(QRectF(left, rect.top(), self.frame_width() * (end - start), rect.height()), strip, QRectF(start * scale, 0, (end - start) * scale, strip.height()))
 
 	def paint_cut(self, painter : QPainter, area : QRectF, shade : QColor, dark : bool) -> None:
 		painter.save()
@@ -1259,6 +1404,7 @@ class VideoCard(SimpleCardWidget):
 		self.timeline = TrimTimeline(self)
 		self.timeline.seeked.connect(self.seek)
 		self.timeline.trimmed.connect(self.on_trimmed)
+		self.timeline.split_removed.connect(self.remove_split)
 		self.timeline.set_picture_height(int(page.session.config.get('editor_strip_height') or TrimTimeline.PICTURE_HEIGHT))
 		layout.addWidget(self.timeline)
 
@@ -1267,11 +1413,11 @@ class VideoCard(SimpleCardWidget):
 		self.button_rows.setSpacing(6)
 		row = QHBoxLayout()
 		row.setSpacing(6)
-		self.split_button = PushButton(FluentIcon.CUT, 'Split Here', self)
-		self.split_button.setToolTip('Split the part at this frame, so one side can be cut out (S)')
-		self.split_button.clicked.connect(self.split)
-		self.cut_button = PushButton(FluentIcon.DELETE, 'Cut Out Part', self)
+		self.split_button = PushButton(FluentIcon.REMOVE, 'Remove Split', self)
 		# wide enough for both of its names, so the buttons beside it stay put
+		self.split_button.setFixedWidth(self.split_button.sizeHint().width())
+		self.split_button.clicked.connect(self.split_or_join)
+		self.cut_button = PushButton(FluentIcon.DELETE, 'Cut Out Part', self)
 		self.cut_button.setFixedWidth(self.cut_button.sizeHint().width())
 		self.cut_button.clicked.connect(self.cut_or_restore)
 		self.start_button = PushButton('Set Start', self)
@@ -1362,10 +1508,19 @@ class VideoCard(SimpleCardWidget):
 			self.clip.cuts.set_end(self.clip.position)
 			self.on_trimmed()
 
-	def split(self) -> None:
+	def split_or_join(self) -> None:
 		if self.can_be_cut():
 			self.pause()
-			self.clip.cuts.split(self.clip.position)
+			cuts, position = self.clip.cuts, self.clip.position
+			if cuts.is_split(position):
+				cuts.remove_split(position)
+			else:
+				cuts.split(position)
+			self.on_trimmed()
+
+	def remove_split(self, frame : int) -> None:
+		if self.can_be_cut():
+			self.clip.cuts.remove_split(frame)
 			self.on_trimmed()
 
 	def cut_or_restore(self) -> None:
@@ -1392,7 +1547,11 @@ class VideoCard(SimpleCardWidget):
 		self.start_button.setEnabled(cuttable)
 		self.end_button.setEnabled(cuttable)
 		cuts, position = (clip.cuts, clip.position) if clip else (None, 0)
-		self.split_button.setEnabled(cuttable and cuts.can_split(position))
+		joinable = cuttable and cuts.is_split(position)
+		self.split_button.setText('Remove Split' if joinable else 'Split Here')
+		self.split_button.setIcon(FluentIcon.REMOVE if joinable else FluentIcon.CUT)
+		self.split_button.setToolTip('Make the parts on both sides of this split one again (S)' if joinable else 'Split the part at this frame, so one side can be cut out (S)')
+		self.split_button.setEnabled(joinable or cuttable and cuts.can_split(position))
 		restore = cuttable and cuts.can_restore(position)
 		self.cut_button.setText('Put Back' if restore else 'Cut Out Part')
 		self.cut_button.setIcon(FluentIcon.RETURN if restore else FluentIcon.DELETE)
@@ -1404,7 +1563,7 @@ class VideoCard(SimpleCardWidget):
 		if not clip:
 			self.info_label.set_parts('', '', '')
 			self.info_label.setToolTip('')
-			self.show_time(0, 0, 1)
+			self.show_time(0, 0, 0, 1)
 			self.time_label.setText('')
 			self.keep_label.set_full_text('')
 			return
@@ -1420,7 +1579,7 @@ class VideoCard(SimpleCardWidget):
 		before = '(%d) clips' % len(clips) + dot if len(clips) > 1 else ''
 		self.info_label.set_parts(before, os.path.basename(clip.path), dot + dot.join(details))
 		self.info_label.setToolTip('%s\n%s' % (clip.path, dot.join(details)))
-		self.show_time(position, clip.frames, clip.fps)
+		self.show_time(cuts.shown_frame(position), position, clip.frames, clip.fps)
 		ranges, count = cuts.ranges(), cuts.count()
 		if clip.is_still():
 			text = '%.1f s, (%d) frames' % (count / clip.fps, count)
@@ -1434,12 +1593,13 @@ class VideoCard(SimpleCardWidget):
 			text += '  ·  all (%d) clips together %s' % (len(clips), format_position(total_seconds({ 'clips': [ clip.job() for clip in clips ], 'join': self.page.edit_panel.join() })))
 		self.keep_label.set_full_text(text)
 
-	def show_time(self, position : int, frames : int, fps : float) -> None:
+	def show_time(self, shown : int, position : int, frames : int, fps : float) -> None:
+		"""the time on the timeline, and the clip's own number of the frame, which Save Frame names its file after"""
 		text = '%s  ·  #%d'
 		# as wide as the clip's last frame needs, so the buttons beside it stay put while it plays
 		longest = text % (format_position(frames / fps), max(frames, 10000))
 		self.time_label.setFixedWidth(self.time_label.fontMetrics().horizontalAdvance(re.sub('[0-9]', '0', longest)) + 4)
-		self.time_label.setText(text % (format_position(position / fps), position))
+		self.time_label.setText(text % (format_position(shown / fps), position))
 
 	# the picture
 
@@ -1462,7 +1622,12 @@ class VideoCard(SimpleCardWidget):
 		if not self.clip:
 			return
 		self.pause()
-		self.clip.position = min(max(0, frame), self.clip.frames - 1)
+		frame = min(max(0, frame), self.clip.frames - 1)
+		for start, end in self.clip.cuts.closed_gaps():
+			# a closed gap is stepped over
+			if start <= frame < end:
+				frame = start - 1 if frame < self.clip.position else end
+		self.clip.position = frame
 		self.timeline.update()
 		self.refresh_labels()
 		self.position_changed.emit()
@@ -3279,7 +3444,7 @@ class EditorPage(QWidget):
 
 	def keyPressEvent(self, event) -> None:
 		card = self.video_card
-		action = { Qt.Key.Key_Space: card.toggle_play, Qt.Key.Key_Left: lambda: card.step(-1), Qt.Key.Key_Right: lambda: card.step(1), Qt.Key.Key_Home: card.skip_to_start, Qt.Key.Key_End: card.skip_to_end, Qt.Key.Key_I: card.set_start, Qt.Key.Key_O: card.set_end, Qt.Key.Key_S: card.split, Qt.Key.Key_F: self.save_frame, Qt.Key.Key_Delete: card.cut_or_restore }.get(event.key())
+		action = { Qt.Key.Key_Space: card.toggle_play, Qt.Key.Key_Left: lambda: card.step(-1), Qt.Key.Key_Right: lambda: card.step(1), Qt.Key.Key_Home: card.skip_to_start, Qt.Key.Key_End: card.skip_to_end, Qt.Key.Key_I: card.set_start, Qt.Key.Key_O: card.set_end, Qt.Key.Key_S: card.split_or_join, Qt.Key.Key_F: self.save_frame, Qt.Key.Key_Delete: card.cut_or_restore }.get(event.key())
 		if action and card.clip and not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
 			action()
 		else:

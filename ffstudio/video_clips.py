@@ -1,5 +1,5 @@
 """the Video Editor's clips without the window: which parts of a clip are kept, and how its picture is turned and cropped"""
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 Box = Tuple[float, float, float, float]
 
@@ -13,17 +13,22 @@ class CutList:
 	"""the pieces of a clip between its first and last kept frame, side by side and each kept or cut out
 
 	marks are the frames where a piece starts, plus the end of the last one, so piece i is marks[i] up to marks[i + 1]. what is
-	before the first mark and after the last is trimmed off. the first and last piece are always kept"""
+	before the first mark and after the last is trimmed off. the first and last piece are always kept
+
+	the gap a cut out piece leaves can be closed, which only changes how the timeline shows it. a closed gap is known by any of
+	its frames, so it stays closed when its edges move"""
 
 	def __init__(self, frames : int) -> None:
 		self.frames = frames
 		self.marks : List[int] = []
 		self.kept : List[bool] = []
+		self.closed : Set[int] = set()
 		self.reset()
 
 	def reset(self) -> None:
 		self.marks = [ 0, self.frames ]
 		self.kept = [ True ]
+		self.closed = set()
 
 	def is_whole(self) -> bool:
 		return self.ranges() == [ (0, self.frames) ]
@@ -54,6 +59,27 @@ class CutList:
 				return index
 		return -1
 
+	def gaps(self) -> List[Tuple[int, int]]:
+		"""the cut out pieces, start and the frame after the end"""
+		return [ (self.marks[index], self.marks[index + 1]) for index, kept in enumerate(self.kept) if not kept and self.marks[index] < self.marks[index + 1] ]
+
+	def closed_gaps(self) -> List[Tuple[int, int]]:
+		return [ (start, end) for start, end in self.gaps() if any(start <= frame < end for frame in self.closed) ]
+
+	def close_gap(self, gap : Tuple[int, int]) -> None:
+		if gap in self.gaps():
+			self.closed.add(gap[0])
+
+	def open_gap(self, gap : Tuple[int, int]) -> None:
+		self.closed = { frame for frame in self.closed if not gap[0] <= frame < gap[1] }
+
+	def shown_frame(self, frame : int) -> int:
+		"""the frame's number on the timeline: with a gap closed it counts from the first kept frame and leaves the closed ones out"""
+		closed = self.closed_gaps()
+		if not closed:
+			return frame
+		return max(0, frame - self.marks[0] - sum(min(frame, end) - start for start, end in closed if start < frame))
+
 	def tidy(self) -> None:
 		"""drops empty pieces, joins cut pieces side by side and trims cut ones off the ends"""
 		pieces : List[list] = []
@@ -74,6 +100,7 @@ class CutList:
 			return
 		self.marks = [ piece[0] for piece in pieces ] + [ pieces[-1][1] ]
 		self.kept = [ piece[2] for piece in pieces ]
+		self.closed = { start for start, end in self.closed_gaps() }
 
 	def can_split(self, frame : int) -> bool:
 		index = self.piece_at(frame)
@@ -86,6 +113,18 @@ class CutList:
 			self.marks.insert(index + 1, frame)
 			self.kept.insert(index, True)
 
+	def is_split(self, frame : int) -> bool:
+		"""whether a frame is the first one after a split, with both sides of it kept"""
+		index = self.piece_at(frame)
+		return index > 0 and self.marks[index] == frame and self.kept[index] and self.kept[index - 1]
+
+	def remove_split(self, frame : int) -> None:
+		"""makes the two pieces beside the split one again"""
+		if self.is_split(frame):
+			index = self.piece_at(frame)
+			self.marks.pop(index)
+			self.kept.pop(index)
+
 	def can_cut(self, frame : int) -> bool:
 		index = self.piece_at(frame)
 		return index >= 0 and self.kept[index] and self.kept.count(True) > 1
@@ -94,6 +133,10 @@ class CutList:
 		if self.can_cut(frame):
 			self.kept[self.piece_at(frame)] = False
 			self.tidy()
+			# what was cut out is seen first, also when it became one with a closed gap beside it
+			index = self.piece_at(frame)
+			if index >= 0:
+				self.open_gap((self.marks[index], self.marks[index + 1]))
 
 	def can_restore(self, frame : int) -> bool:
 		index = self.piece_at(frame)
@@ -103,6 +146,7 @@ class CutList:
 		"""puts back the cut piece a frame is in, or everything trimmed off on that side"""
 		index = self.piece_at(frame)
 		if index >= 0:
+			self.open_gap((self.marks[index], self.marks[index + 1]))
 			self.kept[index] = True
 		elif frame < self.marks[0]:
 			self.marks[0] = 0

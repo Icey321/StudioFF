@@ -878,6 +878,45 @@ class VideoExportTest(unittest.TestCase):
 
 
 class CutListTest(unittest.TestCase):
+	def test_closed_gaps(self) -> None:
+		cuts = CutList(100)
+		for frame in [ 20, 40, 60, 80 ]:
+			cuts.split(frame)
+		cuts.cut(20)
+		cuts.cut(60)
+		kept = cuts.ranges()
+		self.assertEqual(cuts.shown_frame(50), 50)
+		cuts.close_gap((20, 40))
+		self.assertEqual((cuts.closed_gaps(), cuts.ranges()), ([ (20, 40) ], kept))
+		self.assertEqual([ cuts.shown_frame(frame) for frame in [ 0, 19, 40, 50, 99 ] ], [ 0, 19, 20, 30, 79 ])
+		# trimmed at the start the count begins there, and a gap that grows stays closed
+		cuts.set_start(5)
+		cuts.set_start(45)
+		self.assertEqual((cuts.closed_gaps(), cuts.shown_frame(5), cuts.shown_frame(45)), ([ (20, 45) ], 0, 15))
+		# cutting out the part beside it shows them both again
+		cuts.split(50)
+		cuts.cut(45)
+		self.assertEqual((cuts.gaps(), cuts.closed_gaps()), ([ (20, 50), (60, 80) ], []))
+		cuts.close_gap((20, 50))
+		cuts.restore(30)
+		self.assertEqual((cuts.gaps(), cuts.closed), ([ (60, 80) ], set()))
+		cuts.close_gap((60, 80))
+		cuts.reset()
+		self.assertEqual((cuts.closed, cuts.is_reset()), (set(), True))
+
+	def test_remove_split(self) -> None:
+		cuts = CutList(100)
+		for frame in [ 20, 40, 60, 80 ]:
+			cuts.split(frame)
+		cuts.cut(50)
+		# the ends, the middle of a part and the edges of a cut are no splits
+		self.assertEqual([ frame for frame in range(100) if cuts.is_split(frame) ], [ 20, 80 ])
+		cuts.remove_split(40)
+		self.assertEqual(cuts.marks, [ 0, 20, 40, 60, 80, 100 ])
+		cuts.remove_split(20)
+		self.assertEqual((cuts.marks, cuts.kept), ([ 0, 40, 60, 80, 100 ], [ True, False, True, True ]))
+		self.assertEqual(cuts.ranges(), [ (0, 40), (60, 100) ])
+
 	def test_cut_out_the_middle_and_put_it_back(self) -> None:
 		cuts = CutList(100)
 		self.assertFalse(cuts.can_cut(50))
