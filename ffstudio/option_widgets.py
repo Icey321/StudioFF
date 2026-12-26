@@ -7,7 +7,7 @@ from qfluentwidgets import BodyLabel, CaptionLabel, CheckBox, ComboBox, FlowLayo
 
 from ffstudio.face_mapping import FACE_PROCESSORS
 from ffstudio.schema import Schema, format_scalar, same_value
-from ffstudio.widgets import ChoiceButton, DecimalBox, DisabledToolTipFilter, GraySlider, InfoButton, NumberBox, RangeSlider, ResetButton, StarButton, guard_wheel
+from ffstudio.widgets import ChoiceButton, DecimalBox, DisabledToolTipFilter, DragSlider, GraySlider, InfoButton, NumberBox, RangeSlider, ResetButton, StarButton, guard_wheel
 
 AUTO_TEXT = 'Auto'
 # options where nothing means any face and facefusion's 'auto' means the one of the largest source face
@@ -524,6 +524,7 @@ class MultiNumberControl(OptionControl):
 			spin.setFixedWidth(84)
 			spin.valueChanged.connect(self.emit_changed)
 			guard_wheel(spin)
+			DragSlider(spin)
 			cell_layout.addWidget(spin)
 			flow.addWidget(cell)
 			self.spins.append(spin)

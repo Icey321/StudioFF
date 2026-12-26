@@ -1,13 +1,14 @@
 """the Video Editor page: cut, join, crop and turn videos and images and save them as a video, an animation, pictures or sound, all with ffmpeg"""
 import math
 import os
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy
 from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
-from PySide6.QtWidgets import QBoxLayout, QFileDialog, QHBoxLayout, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QBoxLayout, QFileDialog, QGridLayout, QHBoxLayout, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, ComboBox, FluentIcon, IconWidget, IndeterminateProgressBar, LineEdit, PrimaryPushButton, ProgressBar, PushButton, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, Slider, SwitchButton, ToolTipFilter, isDarkTheme, themeColor
 
 from ffstudio.media import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, VideoReader, format_length, format_seconds, is_animated_webp, media_kind, needs_conversion, to_pixmap, usable_path
@@ -18,7 +19,7 @@ from ffstudio.video_clips import SHAPES, CutList, PictureEdit
 from ffstudio.video_export import COLOR_MATRICES, EFFECTS, LOSSLESS_AUDIO, PICTURE, SIDE, SOUND, SUBTITLES, Exporter, automatic_name, can_copy, canvas_size, clip_seconds, color_values, framed_size, has_sound, image_count, is_drawn_on, is_edited, item_opacity, output_extension, output_path, output_time, probe_streams, scaled_size, total_seconds, zoom_at
 from ffstudio.video_images import RUN_LENGTH, STILL_EXTENSIONS, RunReader, StillReader, clear_images, find_runs, is_image, list_run, natural_key, prepare_image, run_ends, run_pattern
 from ffstudio.video_text import COLORS, LARGEST, LOGO_EXTENSIONS, SMALLEST, SUBTITLE_FORMATS, Item, item_rect, paint_item, paint_names, paint_subtitle, read_subtitles
-from ffstudio.widgets import MAIN_BAR_HEIGHT, CollapsibleCard, DisabledToolTipFilter, DriveLabel, PreviewView, StatusLabel, add_edit_button, guard_wheel, with_drive_bar
+from ffstudio.widgets import MAIN_BAR_HEIGHT, CollapsibleCard, DisabledToolTipFilter, DriveLabel, PreviewView, SkipIcon, StatusLabel, add_edit_button, guard_wheel, with_drive_bar
 
 GRAY = ('#707070', '#9a9a9a')
 KINDS = [ ('video', 'Video'), ('animation', 'Animation'), ('images', 'Images'), ('audio', 'Audio') ]
@@ -1108,13 +1109,43 @@ class DetailsLabel(CaptionLabel):
 		self.fit()
 
 
+class KeepLabel(CaptionLabel):
+	"""what is kept, beside the cut buttons. a long text takes a second line, which the row has room for, so the row never gets taller"""
+	def __init__(self, parent : QWidget) -> None:
+		super().__init__(parent)
+		self.full_text = ''
+		elastic(self)
+		self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+		self.setFixedHeight(self.fontMetrics().lineSpacing() * 2 + 2)
+		self.installEventFilter(ToolTipFilter(self))
+
+	def set_full_text(self, text : str) -> None:
+		self.full_text = text
+		self.fit()
+
+	def fit(self) -> None:
+		# breaks the line itself: with qt's word wrap the window no longer gets as small as it may
+		metrics, room = self.fontMetrics(), max(1, self.width() - 2)
+		words, count = self.full_text.split(' '), 0
+		while count < len(words) and metrics.horizontalAdvance(' '.join(words[:count + 1])) <= room:
+			count += 1
+		line, rest = ' '.join(words[:count]).strip(), ' '.join(words[count:]).strip()
+		second = metrics.elidedText(rest, Qt.TextElideMode.ElideRight, room)
+		self.setText('\n'.join(part for part in (line, second) if part))
+		self.setToolTip(self.full_text if second != rest else '')
+
+	def resizeEvent(self, event) -> None:
+		super().resizeEvent(event)
+		self.fit()
+
+
 class VideoCard(SimpleCardWidget):
 	"""the picture, the clips, the timeline and the player buttons"""
 	trim_changed = Signal()
 	position_changed = Signal()
 	# playing went on into another clip
 	clip_played = Signal(int)
-	# from this width on all the buttons fit in one row
+	# from this width on the text of what is kept fits beside the cut buttons
 	WIDE = 740
 
 	def __init__(self, page : 'EditorPage') -> None:
@@ -1183,24 +1214,39 @@ class VideoCard(SimpleCardWidget):
 		layout.addLayout(column, 1)
 
 		# in the middle under the picture
-		row = QHBoxLayout()
-		row.setSpacing(6)
+		self.first_button = tool_button(SkipIcon(False), 'Skip to the beginning (Home)', self)
+		self.first_button.clicked.connect(self.skip_to_start)
 		self.back_button = tool_button(FluentIcon.LEFT_ARROW, 'Previous frame (Left arrow)', self)
 		self.back_button.clicked.connect(lambda: self.step(-1))
 		self.play_button = tool_button(FluentIcon.PLAY_SOLID, 'Play what is kept (Space). Fades between clips, music, steadying, sharpening, cleaned up sound and the sound of an original are only in the saved video', self)
 		self.play_button.clicked.connect(self.toggle_play)
 		self.next_button = tool_button(FluentIcon.RIGHT_ARROW, 'Next frame (Right arrow)', self)
 		self.next_button.clicked.connect(lambda: self.step(1))
+		self.last_button = tool_button(SkipIcon(True), 'Skip to the end (End)', self)
+		self.last_button.clicked.connect(self.skip_to_end)
 		self.mute_button = tool_button(FluentIcon.VOLUME, '', self)
 		self.mute_button.clicked.connect(self.toggle_mute)
-		# as much room on the left as the sound button takes on the right, so Play stays in the middle
-		row.addSpacing(self.mute_button.sizeHint().width() + row.spacing())
-		row.addStretch(1)
-		for button in [ self.back_button, self.play_button, self.next_button ]:
-			row.addWidget(button)
-		row.addStretch(1)
-		row.addWidget(self.mute_button)
-		layout.addLayout(row)
+		self.frame_button = PushButton(FluentIcon.CAMERA, 'Save Frame', self)
+		self.frame_button.clicked.connect(page.save_frame)
+		self.time_label = CaptionLabel('', self)
+		self.time_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+		player = QHBoxLayout()
+		player.setSpacing(6)
+		for button in [ self.first_button, self.back_button, self.play_button, self.next_button, self.last_button ]:
+			player.addWidget(button)
+		sound = QHBoxLayout()
+		sound.setSpacing(6)
+		sound.addStretch(1)
+		for widget in [ self.mute_button, self.time_label, self.frame_button ]:
+			sound.addWidget(widget)
+		# the empty column on the left is as wide as the one on the right while there is room, so Play stays in the middle
+		grid = QGridLayout()
+		grid.setHorizontalSpacing(6)
+		grid.setColumnStretch(0, 1)
+		grid.addLayout(player, 0, 1)
+		grid.addLayout(sound, 0, 2)
+		grid.setColumnStretch(2, 1)
+		layout.addLayout(grid)
 
 		self.clip_row = ClipRow(self)
 		self.clip_scroll = SingleDirectionScrollArea(self, Qt.Orientation.Horizontal)
@@ -1216,14 +1262,11 @@ class VideoCard(SimpleCardWidget):
 		self.timeline.set_picture_height(int(page.session.config.get('editor_strip_height') or TrimTimeline.PICTURE_HEIGHT))
 		layout.addWidget(self.timeline)
 
-		# the cut buttons on the left and the frame on the right, beside each other or in a narrow window one below the other
+		# the cut buttons on the left and what is kept on the right, beside each other or in a narrow window one below the other
 		self.button_rows = QBoxLayout(QBoxLayout.Direction.LeftToRight)
 		self.button_rows.setSpacing(6)
 		row = QHBoxLayout()
 		row.setSpacing(6)
-		self.frame_button = PushButton(FluentIcon.CAMERA, 'Save Frame', self)
-		self.frame_button.clicked.connect(page.save_frame)
-		self.time_label = CaptionLabel('', self)
 		self.split_button = PushButton(FluentIcon.CUT, 'Split Here', self)
 		self.split_button.setToolTip('Split the part at this frame, so one side can be cut out (S)')
 		self.split_button.clicked.connect(self.split)
@@ -1247,19 +1290,11 @@ class VideoCard(SimpleCardWidget):
 		for button in [ self.start_button, self.end_button, self.reset_button ]:
 			row.addWidget(button)
 		row.addStretch(1)
-		self.button_rows.addLayout(row, 1)
-		row = QHBoxLayout()
-		row.setSpacing(6)
-		row.addStretch(1)
-		# the button is last, so it stays put while the time gets longer
-		row.addWidget(self.time_label)
-		row.addSpacing(4)
-		row.addWidget(self.frame_button)
 		self.button_rows.addLayout(row)
-		layout.addLayout(self.button_rows)
-		self.keep_label = CaptionLabel('', self)
+		self.keep_label = KeepLabel(self)
 		self.keep_label.setTextColor(*GRAY)
-		layout.addWidget(self.keep_label, 0, Qt.AlignmentFlag.AlignRight)
+		self.button_rows.addWidget(self.keep_label, 1)
+		layout.addLayout(self.button_rows)
 		self.refresh_mute()
 		self.show_clip(None)
 
@@ -1351,7 +1386,7 @@ class VideoCard(SimpleCardWidget):
 
 	def refresh_labels(self) -> None:
 		clip = self.clip
-		for button in [ self.clear_button, self.back_button, self.play_button, self.next_button, self.mute_button ]:
+		for button in [ self.clear_button, self.first_button, self.back_button, self.play_button, self.next_button, self.last_button, self.mute_button ]:
 			button.setEnabled(clip is not None)
 		cuttable = self.can_be_cut()
 		self.start_button.setEnabled(cuttable)
@@ -1369,8 +1404,9 @@ class VideoCard(SimpleCardWidget):
 		if not clip:
 			self.info_label.set_parts('', '', '')
 			self.info_label.setToolTip('')
+			self.show_time(0, 0, 1)
 			self.time_label.setText('')
-			self.keep_label.setText('')
+			self.keep_label.set_full_text('')
 			return
 		size = '%d × %d' % (clip.width, clip.height)
 		if clip.side:
@@ -1384,7 +1420,7 @@ class VideoCard(SimpleCardWidget):
 		before = '(%d) clips' % len(clips) + dot if len(clips) > 1 else ''
 		self.info_label.set_parts(before, os.path.basename(clip.path), dot + dot.join(details))
 		self.info_label.setToolTip('%s\n%s' % (clip.path, dot.join(details)))
-		self.time_label.setText('%s  ·  #%d' % (format_position(position / clip.fps), position))
+		self.show_time(position, clip.frames, clip.fps)
 		ranges, count = cuts.ranges(), cuts.count()
 		if clip.is_still():
 			text = '%.1f s, (%d) frames' % (count / clip.fps, count)
@@ -1396,7 +1432,14 @@ class VideoCard(SimpleCardWidget):
 			text += ', plays %.1f s at %s' % (clip_seconds(clip.job()), format_speed(clip.effects.get('speed')))
 		if len(clips) > 1:
 			text += '  ·  all (%d) clips together %s' % (len(clips), format_position(total_seconds({ 'clips': [ clip.job() for clip in clips ], 'join': self.page.edit_panel.join() })))
-		self.keep_label.setText(text)
+		self.keep_label.set_full_text(text)
+
+	def show_time(self, position : int, frames : int, fps : float) -> None:
+		text = '%s  ·  #%d'
+		# as wide as the clip's last frame needs, so the buttons beside it stay put while it plays
+		longest = text % (format_position(frames / fps), max(frames, 10000))
+		self.time_label.setFixedWidth(self.time_label.fontMetrics().horizontalAdvance(re.sub('[0-9]', '0', longest)) + 4)
+		self.time_label.setText(text % (format_position(position / fps), position))
 
 	# the picture
 
@@ -1430,6 +1473,13 @@ class VideoCard(SimpleCardWidget):
 		if self.clip:
 			self.pause()
 			self.seek(self.clip.position + count)
+
+	def skip_to_start(self) -> None:
+		self.seek(0)
+
+	def skip_to_end(self) -> None:
+		if self.clip:
+			self.seek(self.clip.frames - 1)
 
 	def show_frame(self) -> None:
 		if self.clip and not self.playing:
@@ -3229,7 +3279,7 @@ class EditorPage(QWidget):
 
 	def keyPressEvent(self, event) -> None:
 		card = self.video_card
-		action = { Qt.Key.Key_Space: card.toggle_play, Qt.Key.Key_Left: lambda: card.step(-1), Qt.Key.Key_Right: lambda: card.step(1), Qt.Key.Key_I: card.set_start, Qt.Key.Key_O: card.set_end, Qt.Key.Key_S: card.split, Qt.Key.Key_F: self.save_frame, Qt.Key.Key_Delete: card.cut_or_restore }.get(event.key())
+		action = { Qt.Key.Key_Space: card.toggle_play, Qt.Key.Key_Left: lambda: card.step(-1), Qt.Key.Key_Right: lambda: card.step(1), Qt.Key.Key_Home: card.skip_to_start, Qt.Key.Key_End: card.skip_to_end, Qt.Key.Key_I: card.set_start, Qt.Key.Key_O: card.set_end, Qt.Key.Key_S: card.split, Qt.Key.Key_F: self.save_frame, Qt.Key.Key_Delete: card.cut_or_restore }.get(event.key())
 		if action and card.clip and not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
 			action()
 		else:

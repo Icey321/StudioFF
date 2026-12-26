@@ -170,6 +170,118 @@ class GraySlider(Slider):
 				self.setThemeColor(QColor(0, 0, 0, 60), QColor(255, 255, 255, 80))
 
 
+class DragSliderPopup(QWidget):
+	"""the small slider DragSlider shows at a number box, it only shows the value, the mouse stays with the box"""
+	GROOVE = 220
+	MARGIN = 6
+
+	def __init__(self, box : QAbstractSpinBox) -> None:
+		super().__init__(box.window())
+		self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+		layout = QHBoxLayout(self)
+		layout.setContentsMargins(self.MARGIN, self.MARGIN, self.MARGIN, self.MARGIN)
+		self.slider = GraySlider(Qt.Orientation.Horizontal, self)
+		self.slider.setRange(box.minimum(), box.maximum())
+		self.slider.setFixedSize(self.GROOVE + self.slider.handle.width(), self.slider.handle.height())
+		self.slider.setValue(box.value())
+		layout.addWidget(self.slider)
+		self.adjustSize()
+
+	def groove_start(self) -> float:
+		"""where the grip's middle is at the lowest value"""
+		return self.MARGIN + self.slider.handle.width() / 2
+
+	def paintEvent(self, _) -> None:
+		painter = QPainter(self)
+		painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+		dark = isDarkTheme()
+		painter.setPen(QColor(90, 90, 90) if dark else QColor(200, 200, 200))
+		painter.setBrush(QColor(43, 43, 43) if dark else QColor(249, 249, 249))
+		painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+
+
+class DragSlider(QObject):
+	"""dragging left or right in a whole number box shows a slider under it and changes the value, a plain click still gives a text cursor"""
+	THRESHOLD = 4
+
+	def __init__(self, box : NumberBox) -> None:
+		super().__init__(box)
+		self.box = box
+		self.popup : Optional[DragSliderPopup] = None
+		self.press_x : Optional[float] = None
+		self.start_x = 0.0
+		self.start_value = 0
+		self.low_x = 0.0
+		self.high_x = 0.0
+		box.lineEdit().installEventFilter(self)
+
+	def eventFilter(self, watched : QObject, event : QEvent) -> bool:
+		kind = event.type()
+		if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+			self.press_x = event.globalPosition().x()
+		elif kind == QEvent.Type.MouseMove and self.press_x is not None:
+			x = event.globalPosition().x()
+			if not event.buttons() & Qt.MouseButton.LeftButton:
+				self.finish()
+				return False
+			if not self.popup and abs(x - self.press_x) >= self.THRESHOLD:
+				self.start(x)
+			if self.popup:
+				self.drag_to(x)
+			# the text is not selected by dragging, a double click selects it
+			return True
+		elif kind in (QEvent.Type.MouseButtonRelease, QEvent.Type.Hide):
+			self.finish()
+		elif kind == QEvent.Type.Wheel and self.popup:
+			return True
+		return False
+
+	def start(self, x : float) -> None:
+		# a number typed but not entered yet counts
+		self.box.interpretText()
+		self.box.lineEdit().deselect()
+		self.start_x = x
+		self.start_value = self.box.value()
+		self.popup = popup = DragSliderPopup(self.box)
+		# the popup belongs to the window, it must not stay behind when the box goes away
+		self.box.destroyed.connect(popup.deleteLater)
+		window = self.box.window()
+		span = max(1, self.box.maximum() - self.box.minimum())
+		grip = popup.groove_start() + (self.start_value - self.box.minimum()) / span * popup.GROOVE
+		# the grip starts right under the mouse, unless the window edge is in the way
+		left = round(window.mapFromGlobal(QPointF(x, 0)).x() - grip)
+		left = max(4, min(left, window.width() - popup.width() - 4))
+		corner = self.box.mapTo(window, QPoint(0, 0))
+		top = corner.y() + self.box.height() + 4
+		if top + popup.height() > window.height() - 4:
+			top = corner.y() - popup.height() - 4
+		popup.move(left, top)
+		self.low_x = window.mapToGlobal(QPointF(left + popup.groove_start(), 0)).x()
+		self.high_x = self.low_x + popup.GROOVE
+		self.box.lineEdit().setCursor(Qt.CursorShape.SizeHorCursor)
+		popup.show()
+		popup.raise_()
+
+	def drag_to(self, x : float) -> None:
+		# each side is stretched to its end of the slider, so the value never jumps at the start and both ends can be reached
+		if x >= self.start_x:
+			ratio = (x - self.start_x) / max(1.0, self.high_x - self.start_x)
+			value = self.start_value + ratio * (self.box.maximum() - self.start_value)
+		else:
+			ratio = (self.start_x - x) / max(1.0, self.start_x - self.low_x)
+			value = self.start_value - ratio * (self.start_value - self.box.minimum())
+		self.box.setValue(max(self.box.minimum(), min(self.box.maximum(), round(value))))
+		self.popup.slider.setValue(self.box.value())
+
+	def finish(self) -> None:
+		self.press_x = None
+		if self.popup:
+			self.popup.hide()
+			self.popup.deleteLater()
+			self.popup = None
+			self.box.lineEdit().setCursor(Qt.CursorShape.IBeamCursor)
+
+
 class StatusLabel(BodyLabel):
 	"""the status above a run's progress bar, with a green check before it when the run finished
 
@@ -565,6 +677,27 @@ class StarIcon(FluentIconBase):
 		self.render(painter, QRectF(0, 0, 32, 32))
 		painter.end()
 		return QIcon(pixmap)
+
+
+class SkipIcon(StarIcon):
+	"""the arrow of the frame buttons, up against a bar: skip to the beginning or the end"""
+	def __init__(self, forward : bool) -> None:
+		super().__init__()
+		self.forward = forward
+
+	def render(self, painter : QPainter, rect, theme = Theme.AUTO, indexes = None, **attributes) -> None:
+		rect = QRectF(rect)
+		size = rect.width()
+		painter.save()
+		painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+		painter.translate(rect.center())
+		if self.forward:
+			painter.scale(-1, 1)
+		painter.setPen(QPen(QColor(255, 255, 255) if isDarkTheme() else QColor(0, 0, 0), size / 16, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+		painter.drawLine(QPointF(-0.46 * size, -0.4 * size), QPointF(-0.46 * size, 0.4 * size))
+		painter.drawLine(QPointF(-0.28 * size, 0), QPointF(0.46 * size, 0))
+		painter.drawPolyline(QPolygonF([ QPointF(0.08 * size, -0.36 * size), QPointF(-0.28 * size, 0), QPointF(0.08 * size, 0.36 * size) ]))
+		painter.restore()
 
 
 def star_icon() -> StarIcon:
