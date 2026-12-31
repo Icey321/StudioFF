@@ -1896,8 +1896,7 @@ class BatchPage(SourceSelection, QWidget):
 			self.session.prepare_facefusion_video(item.get('target'), self.run_preview)
 			return
 		frame = self.scaled_frame(item)
-		run_frame = self.run_frame(item)
-		if frame is None or run_frame is None:
+		if frame is None:
 			self.preview_label.setText('Could not read %s' % short_name(item.get('target')))
 			return
 		if self.needs_match(item):
@@ -1906,6 +1905,16 @@ class BatchPage(SourceSelection, QWidget):
 			self.preview_waits_for_match = True
 			self.preview_label.setText('Finding the picked face in this frame…')
 			self.schedule_face_scan()
+			return
+		index = self.preview_frame_index(item.get('target'))
+		if not self.session.run_frame_ready(item.get('target'), index):
+			# read off the ui thread first, for the output that is still picked by then
+			key = self.run_key(item)
+			self.session.prepare_run_frame(item.get('target'), index, self.run_preview, lambda: bool(self.preview_item()) and self.run_key(self.preview_item()) == key)
+			return
+		run_frame = self.run_frame(item)
+		if run_frame is None:
+			self.preview_label.setText('Could not read %s' % short_name(item.get('target')))
 			return
 		os.makedirs(PREVIEW_DIR, exist_ok = True)
 		frame_path = os.path.join(PREVIEW_DIR, 'batch_frame.jpg')

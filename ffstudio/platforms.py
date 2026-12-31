@@ -89,7 +89,8 @@ def script_command(program : str, args : List[str]) -> Tuple[str, List[str]]:
 def show_in_folder(path : str) -> None:
 	"""opens the folder holding path, with path picked where the file manager can do that"""
 	if IS_WINDOWS:
-		subprocess.Popen([ 'explorer', '/select,', path ])
+		# as one text: a list only gets quotes around a path with a space, and explorer cuts a bare path at a comma
+		subprocess.Popen('explorer /select,"%s"' % os.path.normpath(path))
 	elif IS_MAC:
 		subprocess.Popen([ 'open', '-R', path ])
 	else:

@@ -2217,6 +2217,8 @@ class StudioPage(SourceSelection, QWidget):
 			# a gif's frame is read from its video, made off the ui thread first
 			self.prepare_target(self.preview_frame)
 			return
+		if not self.prepare_frame(self.on_frame_prepared):
+			return
 		frame = self.preview_source_frame()
 		if frame is None:
 			self.session.notify.emit('error', 'Preview', 'Could not read the current frame.')
@@ -2258,6 +2260,23 @@ class StudioPage(SourceSelection, QWidget):
 		self.preview_mode = True
 		if not self.session.run_facefusion('Previewing frame #%d' % self.target_card.current_frame_index(), args, preview = True):
 			self.pending_output = ''
+
+	def prepare_frame(self, then : Callable[[], None]) -> bool:
+		"""whether the shown frame of a video is read the way facefusion reads it. if not, that is done off the ui thread and
+		then is called after it, unless another target was chosen meanwhile"""
+		target, index = self.target_path, self.target_card.current_frame_index()
+		if self.session.run_frame_ready(target, index):
+			return True
+		self.session.prepare_run_frame(target, index, then, lambda: self.target_path == target)
+		return False
+
+	def on_frame_prepared(self) -> None:
+		if self.freed or self.chain or self.run_active() or self.session.batch_running or self.session.runner.is_running():
+			# something else started while the frame was read, a live preview follows it
+			if self.session.config.get('live_preview'):
+				self.run_live_preview()
+			return
+		self.preview_frame()
 
 	def preview_source_frame(self) -> Optional[numpy.ndarray]:
 		"""the shown target frame a preview runs on, at most PREVIEW_MAX_SIDE on its short side"""
@@ -2375,6 +2394,9 @@ class StudioPage(SourceSelection, QWidget):
 			self.known_shown = None
 			return False
 		if self.known_shown != tag:
+			if not self.prepare_frame(self.show_known_result):
+				# it shows once its frame is read
+				return True
 			frame = self.preview_source_frame()
 			if frame is None:
 				return False

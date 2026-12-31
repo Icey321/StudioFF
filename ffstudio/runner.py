@@ -176,8 +176,9 @@ class ProcessRunner(QObject):
 				before = self.buffer[:match.start()]
 				if before.strip():
 					self.emit_line(before)
-				# an unterminated status could still be growing, wait for more output
+				# an unterminated status could still be growing, wait for more output. what came before it is told already
 				if match.end() == len(self.buffer) and not final:
+					self.buffer = self.buffer[match.start():]
 					return
 				done = len(match.group('done'))
 				total = done + len(match.group('todo'))

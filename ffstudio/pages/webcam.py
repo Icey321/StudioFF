@@ -169,6 +169,7 @@ class WebcamPage(SourceSelection, QWidget):
 		# one frame goes out to load the models, again after a model or processor changed
 		self.warm_needed = False
 		self.models_ready = False
+		self.models_freed = False
 		self.swapped_count = 0
 		self.frame_times : Deque[float] = deque(maxlen = FPS_WINDOW)
 		self.last_answer = 0.0
@@ -179,6 +180,11 @@ class WebcamPage(SourceSelection, QWidget):
 		self.idle_timer.setSingleShot(True)
 		self.idle_timer.setInterval(SERVER_IDLE_MINUTES * 60 * 1000)
 		self.idle_timer.timeout.connect(self.server.stop)
+		# models loaded ahead of Swap Face are let go this long after the page is left, and loaded again when it shows
+		self.leave_timer = QTimer(self)
+		self.leave_timer.setSingleShot(True)
+		self.leave_timer.setInterval(SERVER_IDLE_MINUTES * 60 * 1000)
+		self.leave_timer.timeout.connect(self.free_models)
 		# options changed while streaming go to facefusion together, a slider sends many changes
 		self.state_timer = QTimer(self)
 		self.state_timer.setSingleShot(True)
@@ -281,6 +287,8 @@ class WebcamPage(SourceSelection, QWidget):
 		self.client.failed.connect(self.on_failed)
 		self.client.refused.connect(self.on_refused)
 		self.client.closed.connect(self.on_stream_closed)
+		self.client.frame_lost.connect(self.on_frame_lost)
+		self.client.hung.connect(self.on_hung)
 		self.store.value_changed.connect(self.on_value_changed)
 		self.store.schema_changed.connect(self.refresh_locks)
 		# listing the cameras makes windows open each one for a moment to read its sizes, and say Python is using the
@@ -466,11 +474,26 @@ class WebcamPage(SourceSelection, QWidget):
 		if self.virtual_box.isChecked() and not self.virtual_camera.running and is_installed():
 			# checked last time, the virtual camera comes back the first time the page shows
 			self.virtual_camera.start()
+		self.leave_timer.stop()
 		self.sync_camera()
+		if self.models_freed:
+			self.models_freed = False
+			self.preload()
 
 	def hideEvent(self, event) -> None:
 		super().hideEvent(event)
 		self.sync_camera()
+		self.leave_timer.start()
+
+	def free_models(self) -> None:
+		"""the page was left a while ago with the camera on and the swap off: facefusion lets go of its models"""
+		if self.isVisible() or not self.preloading:
+			return
+		self.end_stream()
+		self.set_status('Swap off')
+		self.idle_timer.stop()
+		self.server.stop()
+		self.models_freed = True
 
 	def open_camera(self) -> None:
 		self.close_camera()
@@ -700,6 +723,22 @@ class WebcamPage(SourceSelection, QWidget):
 		if not quiet:
 			self.session.notify.emit('error', 'Webcam stopped', text)
 
+	def on_frame_lost(self, loading : bool) -> None:
+		"""a frame got no answer, the next one goes out in its place"""
+		if self.preloading:
+			self.warm_needed = not self.models_ready
+		if not self.models_ready:
+			self.set_status('Still loading the models…')
+		elif self.is_live() and not loading:
+			self.set_status('FaceFusion did not answer, sending the next frame…')
+		self.send_latest()
+
+	def on_hung(self) -> None:
+		self.on_failed('FaceFusion stopped answering. Press Swap Face to try again.')
+		# the next start gets a new api, this one may never answer again
+		self.idle_timer.stop()
+		self.server.stop()
+
 	def on_refused(self, keys : List[str]) -> None:
 		schema = self.store.schema
 		names = [ schema.option_label(schema.options.get(key)) if schema and key in schema.options else key for key in keys ]
@@ -762,4 +801,5 @@ class WebcamPage(SourceSelection, QWidget):
 		self.virtual_camera.stop()
 		self.close_camera()
 		self.idle_timer.stop()
+		self.leave_timer.stop()
 		self.server.stop()

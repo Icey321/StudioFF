@@ -15,6 +15,7 @@ from PySide6.QtNetwork import QAbstractSocket, QHttpMultiPart, QHttpPart, QNetwo
 from PySide6.QtWebSockets import QWebSocket, QWebSocketHandshakeOptions
 
 from ffstudio.environment import create_process_environment
+from ffstudio.media import image_size
 from ffstudio.runner import ProcessRunner
 
 API_HOST = '127.0.0.1'
@@ -28,6 +29,14 @@ TOKEN_RENEW_SECONDS = 4 * 60
 # the api starts listening a moment after it logs that it started
 SESSION_ATTEMPTS = 20
 SESSION_RETRY_MS = 500
+# a frame without an answer after this long is given up and the next one goes out: facefusion skips a frame it cannot read
+# without a word. slow computers get SLOW_FRAMES times what their last frame took
+ANSWER_SECONDS = 15
+SLOW_FRAMES = 4
+# the first frame, and one after new options, may load or even download models
+LOADING_SECONDS = 120
+# this many frames in a row without an answer end the stream, but not while models may still load
+LOST_LIMIT = 3
 
 
 def free_port() -> int:
@@ -38,6 +47,12 @@ def free_port() -> int:
 
 def upload_ready_path(path : str, folder : str) -> str:
 	"""the source itself, or a copy scaled down to fit when it is bigger than the api takes (64 to 4096 px a side)"""
+	size = image_size(path)
+	if size and max(size) <= API_RESOLUTION_MAX:
+		return path
+	copy_path = os.path.join(folder, hashlib.sha1(os.path.abspath(path).encode()).hexdigest()[:16] + '.png')
+	if size and os.path.isfile(copy_path) and os.path.getmtime(copy_path) >= os.path.getmtime(path):
+		return copy_path
 	# a video or audio source does not decode and goes as it is
 	image = cv2.imdecode(numpy.fromfile(path, numpy.uint8), cv2.IMREAD_COLOR) if os.path.isfile(path) else None
 	if image is None or max(image.shape[:2]) <= API_RESOLUTION_MAX:
@@ -45,9 +60,7 @@ def upload_ready_path(path : str, folder : str) -> str:
 	scale = API_RESOLUTION_MAX / max(image.shape[:2])
 	scaled = cv2.resize(image, (max(API_RESOLUTION_MIN, int(image.shape[1] * scale)), max(API_RESOLUTION_MIN, int(image.shape[0] * scale))), interpolation = cv2.INTER_AREA)
 	os.makedirs(folder, exist_ok = True)
-	copy_path = os.path.join(folder, hashlib.sha1(os.path.abspath(path).encode()).hexdigest()[:16] + '.png')
-	if not os.path.isfile(copy_path) or os.path.getmtime(copy_path) < os.path.getmtime(path):
-		cv2.imencode('.png', scaled)[1].tofile(copy_path)
+	cv2.imencode('.png', scaled)[1].tofile(copy_path)
 	return copy_path
 
 
@@ -88,6 +101,13 @@ class FrameGate:
 		self.in_flight = False
 		frame, self.waiting = self.waiting, None
 		return self.offer(frame) if frame is not None else None
+
+	def expire(self, seconds : float) -> bool:
+		"""gives up on the frame in flight when it is out longer than this, so the next one offered goes"""
+		if not self.in_flight or time.monotonic() - self.sent_at < seconds:
+			return False
+		self.reset()
+		return True
 
 	def reset(self) -> None:
 		self.in_flight = False
@@ -156,6 +176,10 @@ class StreamClient(QObject):
 	# option names the api refused
 	refused = Signal(list)
 	closed = Signal()
+	# a frame got no answer in time and the next one may go, true while models may still be loading
+	frame_lost = Signal(bool)
+	# facefusion answers no more, the api itself has to start again
+	hung = Signal()
 
 	def __init__(self, parent : Optional[QObject] = None) -> None:
 		super().__init__(parent)
@@ -171,6 +195,13 @@ class StreamClient(QObject):
 		self.renew_timer.setInterval(TOKEN_RENEW_SECONDS * 1000)
 		self.renew_timer.timeout.connect(self.renew_session)
 		self.replies : List[QNetworkReply] = []
+		# since when models may be loading, none once a frame sent later came back
+		self.loading_since : Optional[float] = None
+		self.last_elapsed = 0.0
+		self.lost_frames = 0
+		self.answer_timer = QTimer(self)
+		self.answer_timer.setInterval(1000)
+		self.answer_timer.timeout.connect(self.check_answer)
 
 	# requests
 
@@ -272,8 +303,10 @@ class StreamClient(QObject):
 	def set_state(self, values : Dict[str, Any], then : Optional[Callable[[], None]] = None) -> None:
 		"""all values at once, and one at a time when the api refuses the lot, so the refused ones can be named"""
 		state = api_state_values(values, self.allowed)
+		self.loading_since = time.monotonic()
 
 		def on_state(status : int, _ : Any) -> None:
+			self.loading_since = time.monotonic()
 			if status == 400 and len(state) > 1:
 				self.set_one_by_one(list(state.items()), [], then)
 				return
@@ -304,6 +337,10 @@ class StreamClient(QObject):
 	# stream
 
 	def open_stream(self) -> None:
+		self.loading_since = time.monotonic()
+		self.last_elapsed = 0.0
+		self.lost_frames = 0
+		self.answer_timer.start()
 		self.socket = QWebSocket()
 		self.socket.setParent(self)
 		self.socket.connected.connect(self.opened.emit)
@@ -330,18 +367,36 @@ class StreamClient(QObject):
 
 	def on_frame(self, message : QByteArray) -> None:
 		elapsed = time.monotonic() - self.gate.sent_at
+		self.last_elapsed = elapsed
+		self.lost_frames = 0
+		if self.loading_since is not None and self.gate.sent_at > self.loading_since:
+			self.loading_since = None
 		self.frame_received.emit(bytes(message.data()), elapsed)
 		frame = self.gate.answered()
 		if frame is not None and self.is_open():
 			self.socket.sendBinaryMessage(QByteArray(frame))
 
+	def check_answer(self) -> None:
+		loading = self.loading_since is not None
+		if not self.is_open() or not self.gate.expire(LOADING_SECONDS if loading else max(ANSWER_SECONDS, SLOW_FRAMES * self.last_elapsed)):
+			return
+		if not loading:
+			self.lost_frames += 1
+			if self.lost_frames >= LOST_LIMIT:
+				self.answer_timer.stop()
+				self.hung.emit()
+				return
+		self.frame_lost.emit(loading)
+
 	def on_disconnected(self) -> None:
+		self.answer_timer.stop()
 		self.gate.reset()
 		self.closed.emit()
 
 	def close(self) -> None:
 		"""closes the stream and ends the session, facefusion removes the session's uploads with it"""
 		self.renew_timer.stop()
+		self.answer_timer.stop()
 		self.gate.reset()
 		if self.socket is not None:
 			socket_, self.socket = self.socket, None

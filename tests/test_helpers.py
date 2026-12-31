@@ -13,11 +13,11 @@ from types import SimpleNamespace
 import cv2
 import numpy
 from PIL import Image
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QProcess, Signal
 
 from unittest import mock
 
-from ffstudio import config, gif_run, virtual_camera
+from ffstudio import cleanup, config, gif_run, media, platforms, stream_client, virtual_camera
 from ffstudio.config import AppConfig, migrate_data_dir
 from ffstudio.environment import facefusion_stamp, is_newer_version, read_facefusion_commit
 from ffstudio.face_mapping import SELECTED, pass_distance, person_face_maps, plan_passes, source_face_maps
@@ -26,11 +26,13 @@ from ffstudio.output_name import build_output, build_output_path, clean_name, ex
 from ffstudio.pages.batch import BatchPage
 from ffstudio.pages.benchmark import BenchmarkPage
 from ffstudio.pages.studio import SourceSelection, StudioPage
+from ffstudio.pages.webcam import WebcamPage
 from ffstudio.platforms import drive_is_off
 from ffstudio.runner import WORKER_RETRY_SECONDS, PreviewWorker, ProcessRunner
 from ffstudio.schema import Schema, build_option_args, effective_option_values, run_value, schema_is_stale
 from ffstudio.session import OptionStore, Session, load_values
-from ffstudio.stream_client import FrameGate, allowed_api_keys, api_state_values, upload_ready_path
+from ffstudio.monitor import SystemMonitor
+from ffstudio.stream_client import FrameGate, StreamClient, allowed_api_keys, api_state_values, upload_ready_path
 from ffstudio.webcam_options import webcam_locks
 from ffstudio import video_export, video_images
 from ffstudio.video_clips import CutList, PictureEdit
@@ -404,6 +406,17 @@ class ProgressParsingTest(unittest.TestCase):
 		self.assertEqual(lines, [ 'before', '[to_video] after' ])
 		self.assertEqual(progress, [ ('processing', 0.75, '75%  ·  30/40 frames') ])
 
+	def test_a_line_before_a_growing_bar_is_told_once(self) -> None:
+		runner = ProcessRunner()
+		lines, progress = [], []
+		runner.log.connect(lines.append)
+		runner.progress.connect(lambda title, ratio, status: progress.append(ratio))
+		for text in [ 'loading ' + BAR % ('processing', '=', '===', '2'), '5', '%' ]:
+			runner.buffer += text
+			runner.flush_buffer(final = False)
+		runner.flush_buffer(final = True)
+		self.assertEqual((lines, progress), ([ 'loading' ], [ 0.25 ]))
+
 	def test_growing_status_waits(self) -> None:
 		runner = ProcessRunner()
 		progress = []
@@ -723,6 +736,23 @@ class VideoExportTest(unittest.TestCase):
 			self.assertEqual(numbers[-4:], [ 36, 37, 38, 39 ])
 		pictures = dict(cut, kind = 'images', options = { 'format': 'png', 'every': 'all', 'size': None })
 		self.assertEqual(len(os.listdir(self.run_job(pictures, 'part frames'))), video_export.image_count(pictures, 'all'))
+
+	def test_a_command_too_long_for_windows(self) -> None:
+		image = os.path.join(self.folder, 'photo.png')
+		cv2.imwrite(image, numpy.full((48, 64, 3), 90, numpy.uint8))
+		still = { 'path': image, 'file': image, 'still': True, 'parts': [ (0, 30) ], 'frames': 30, 'fps': 30, 'width': 64, 'height': 48, 'hdr': False, 'audio': False, 'rotate': 0, 'flip_h': False, 'flip_v': False, 'crop': None, 'zoom': 'both' }
+		job = { 'kind': 'video', 'options': { 'format': 'mp4', 'quality': 'small', 'fps': None, 'size': None, 'sound': False, 'copy': False }, 'clips': [ dict(still) for _ in range(40) ], 'join': { 'style': 'fade', 'seconds': 0.5, 'fit': 'bars' } }
+		self.assertGreater(len(subprocess.list2cmdline(video_export.build_commands(job, 'out.mp4')[0])), 32767)
+		exporter = video_export.Exporter()
+		results = []
+		exporter.finished.connect(lambda output, error: results.append((output, error)))
+		target = os.path.join(self.folder, 'long.mp4')
+		exporter.start(job, target)
+		while exporter.is_running():
+			exporter.process.waitForFinished(120000)
+		self.assertEqual(results, [ (target, '') ])
+		self.assertAlmostEqual(self.length(target, 'v'), video_export.total_seconds(job), delta = 0.1)
+		self.assertEqual(exporter.folder, '')
 
 	def test_fade_keeps_the_sound(self) -> None:
 		# ffmpeg dropped the sound from the fade on in about one of four runs, or all of it
@@ -1053,6 +1083,34 @@ class SettingsSaveTest(unittest.TestCase):
 		app_config.set('theme', 'dark')
 		with mock.patch('os.replace', side_effect = [ PermissionError('held'), PermissionError('held'), mock.DEFAULT ], wraps = os.replace):
 			self.assertTrue(app_config.save())
+		self.assertEqual(self.stored_theme(), 'dark')
+
+	def test_autosave_writes_only_changes(self) -> None:
+		app_config = AppConfig()
+		app_config.set('theme', 'dark')
+		self.assertTrue(app_config.save_if_changed())
+		self.assertEqual(self.stored_theme(), 'dark')
+		with mock.patch.object(app_config, 'write_file') as write_file:
+			app_config.save_if_changed()
+			write_file.assert_not_called()
+			# also a change inside a list or a dict
+			app_config.get('options')['face_mask_blur'] = 0.5
+			app_config.save_if_changed()
+			write_file.assert_called_once()
+
+	def test_a_damaged_file_gives_way_to_its_backup(self) -> None:
+		app_config = AppConfig()
+		app_config.set('theme', 'dark')
+		app_config.save()
+		days = [ '2026-12-%02d' % day for day in range(1, 9) ]
+		for day in days:
+			with mock.patch('time.strftime', return_value = day):
+				AppConfig().save()
+		self.assertEqual(AppConfig.backup_names(), [ 'config-%s.json' % day for day in days[-config.BACKUP_DAYS:] ])
+		pathlib.Path(self.config_file).write_text('{ "theme": ')
+		restored = AppConfig()
+		self.assertEqual((restored.get('theme'), restored.restored_day, restored.loaded, restored.from_file), ('dark', '2026-12-08', False, False))
+		restored.save()
 		self.assertEqual(self.stored_theme(), 'dark')
 
 	def test_a_file_held_for_good_is_told_once_and_kept(self) -> None:
@@ -1404,6 +1462,208 @@ class GifWaitTest(unittest.TestCase):
 		StudioPage.prepare_target(page, start)
 		Session.on_gif_video(session, 'a.gif', 'a.mp4')
 		self.assertEqual(started, [ 'a.gif' ])
+
+
+class StoredListsTest(unittest.TestCase):
+	SCHEMA = Schema({ 'options':
+	{
+		'face_mask_types': { 'default': [ 'box' ], 'choices': [ 'box', 'occlusion' ], 'type': 'str', 'multiple': True, 'group': 'face_masker' },
+		'face_mask_padding': { 'default': [ 0, 0, 0, 0 ], 'range': { 'min': 0, 'max': 100 }, 'type': 'int', 'multiple': True, 'group': 'face_masker' },
+		'execution_device_ids': { 'default': [ '0' ], 'type': 'int', 'multiple': True, 'group': 'execution' },
+		'face_mask_blur': { 'default': 0.3, 'range': { 'min': 0, 'max': 1 }, 'type': 'float', 'multiple': False, 'group': 'face_masker' }
+	} })
+
+	def load(self, dest : str, value):
+		return load_values(self.SCHEMA, { dest: value })[dest]
+
+	def test_good_values_stay(self) -> None:
+		for dest, value in [ ('face_mask_types', [ 'occlusion', 'box' ]), ('face_mask_types', []), ('face_mask_padding', [ 1, 2, 3, 4 ]), ('execution_device_ids', [ '0', 1 ]), ('face_mask_blur', 0.5) ]:
+			self.assertEqual(self.load(dest, value), value)
+
+	def test_bad_values_go(self) -> None:
+		self.assertEqual(self.load('face_mask_types', [ 'gone', 'occlusion' ]), [ 'occlusion' ])
+		self.assertEqual(self.load('face_mask_types', [ 'gone' ]), [ 'box' ])
+		self.assertEqual(self.load('face_mask_types', 'box'), [ 'box' ])
+		self.assertEqual(self.load('face_mask_padding', [ 1, 2 ]), [ 0, 0, 0, 0 ])
+		self.assertEqual(self.load('face_mask_padding', [ 1, 2, 'x', 4 ]), [ 0, 0, 0, 0 ])
+		self.assertEqual(self.load('face_mask_blur', [ 0.5 ]), 0.3)
+		self.assertEqual(self.load('face_mask_blur', 'x'), 0.3)
+
+
+class UnusedFilesTest(unittest.TestCase):
+	def test_only_old_folders_nothing_names_are_removed(self) -> None:
+		with tempfile.TemporaryDirectory() as parent:
+			def make(name : str, old : bool) -> str:
+				path = pathlib.Path(parent, name, 'photo.png')
+				path.parent.mkdir()
+				path.touch()
+				for one in [ path, path.parent ] if old else []:
+					os.utime(one, (1, 1))
+				return str(path)
+			used, target = make('a' * 16, True), 'D:/clip.mp4'
+			make('b' * 16, True)
+			make('c' * 16, False)
+			make('my folder', True)
+			mapped = os.path.basename(cleanup.people_dir(target))
+			make(mapped, True)
+			names = cleanup.used_names({ 'batch': { 'target_files': [ used.replace('/', os.sep) ] }, 'face_maps': { target: {} } })
+			cleanup.remove_unused(names, [ parent, os.path.join(parent, 'none') ])
+			self.assertEqual(sorted(os.listdir(parent)), sorted([ 'a' * 16, 'c' * 16, 'my folder', mapped ]))
+
+
+class SmallImageTest(unittest.TestCase):
+	def test_a_big_photo_is_read_small_and_upright(self) -> None:
+		with tempfile.TemporaryDirectory() as folder:
+			path = os.path.join(folder, 'turned.jpg')
+			exif = Image.Exif()
+			exif[0x0112] = 6
+			Image.new('RGB', (4000, 2000), (200, 30, 30)).save(path, exif = exif)
+			small = media.read_small_image(path, 100)
+			self.assertEqual(small.shape[:2], (500, 250))
+			self.assertEqual(read_image(path).shape[:2], (4000, 2000))
+			# a small one is read whole
+			Image.new('RGB', (150, 100)).save(path)
+			self.assertEqual(media.read_small_image(path, 100).shape[:2], (100, 150))
+			pathlib.Path(path).write_bytes(b'')
+			self.assertIsNone(media.read_small_image(path, 100))
+
+	def test_the_size_is_read_without_the_picture(self) -> None:
+		with tempfile.TemporaryDirectory() as folder:
+			path = os.path.join(folder, 'face.png')
+			cv2.imwrite(path, numpy.zeros((100, 80, 3), numpy.uint8))
+			with mock.patch('cv2.imdecode', side_effect = AssertionError('decoded')):
+				self.assertEqual(upload_ready_path(path, folder), path)
+			big = os.path.join(folder, 'big.png')
+			cv2.imwrite(big, numpy.zeros((5000, 100, 3), numpy.uint8))
+			os.utime(big, (1000, 1000))
+			copy = upload_ready_path(big, folder)
+			self.assertEqual(media.image_size(copy)[1], 4096)
+			# the copy is made once, and again when the photo changed
+			with mock.patch('cv2.imdecode', side_effect = AssertionError('decoded')):
+				self.assertEqual(upload_ready_path(big, folder), copy)
+				os.utime(big, (4000000000, 4000000000))
+				self.assertRaises(AssertionError, upload_ready_path, big, folder)
+
+
+class GifVideosTest(unittest.TestCase):
+	def test_the_last_used_are_kept(self) -> None:
+		with tempfile.TemporaryDirectory() as folder:
+			for number in range(7):
+				path = pathlib.Path(folder, 'gif_%d.mp4' % number)
+				path.touch()
+				os.utime(path, (1000 + number, 1000 + number))
+			pathlib.Path(folder, 'other.mp4').touch()
+			media.drop_old_gif_videos(folder, 4)
+			self.assertEqual(sorted(os.listdir(folder)), [ 'gif_3.mp4', 'gif_4.mp4', 'gif_5.mp4', 'gif_6.mp4', 'other.mp4' ])
+
+
+class ShowInFolderTest(unittest.TestCase):
+	@unittest.skipUnless(platforms.IS_WINDOWS, 'explorer')
+	def test_a_comma_stays_in_the_path(self) -> None:
+		with mock.patch('subprocess.Popen') as popen:
+			platforms.show_in_folder('D:/a,b/c.mp4')
+		self.assertEqual(popen.call_args.args[0], 'explorer /select,"%s"' % os.path.join('D:' + os.sep, 'a,b', 'c.mp4'))
+
+
+class RunFrameTest(unittest.TestCase):
+	def test_read_once_and_off_the_ui_thread(self) -> None:
+		with tempfile.TemporaryDirectory() as folder:
+			path = os.path.join(folder, 'clip.mp4')
+			pathlib.Path(path).touch()
+			with mock.patch.object(config, 'CONFIG_FILE', os.path.join(folder, 'config.json')):
+				session = Session()
+			session.config.set('python_path', sys.executable)
+			work = []
+			session.background.run = lambda job, then, fallback = None: work.append((job, then))
+			frame = numpy.ones((4, 4, 3), numpy.uint8)
+			called = []
+			first = lambda: called.append('first')
+			with mock.patch('ffstudio.session.read_facefusion_frame', return_value = frame) as read:
+				self.assertFalse(session.run_frame_ready(path, 3))
+				session.prepare_run_frame(path, 3, first)
+				session.prepare_run_frame(path, 3, first)
+				session.prepare_run_frame(path, 3, lambda: called.append('unwanted'), lambda: False)
+				self.assertEqual((len(work), called, read.call_count), (1, [], 0))
+				job, then = work[0]
+				then(job())
+				self.assertEqual(called, [ 'first' ])
+				self.assertTrue(session.run_frame_ready(path, 3))
+				self.assertIs(session.run_frame(path, 3, None), frame)
+				self.assertEqual(read.call_count, 1)
+				self.assertTrue(session.run_frame_ready(os.path.join(folder, 'photo.jpg'), 0))
+
+
+class NoSchemaTest(unittest.TestCase):
+	def test_saved_options_survive_without_a_schema(self) -> None:
+		with tempfile.TemporaryDirectory() as folder, mock.patch.object(config, 'CONFIG_FILE', os.path.join(folder, 'config.json')), mock.patch.object(Schema, 'load', return_value = None):
+			pathlib.Path(config.CONFIG_FILE).write_text(json.dumps({ 'options': { 'face_mask_blur': 0.7 } }))
+			session = Session()
+			for save in [ session.autosave, session.save ]:
+				save()
+				self.assertEqual(json.loads(pathlib.Path(config.CONFIG_FILE).read_text())['options'], { 'face_mask_blur': 0.7 })
+
+
+class LostFrameTest(unittest.TestCase):
+	def test_the_next_frame_goes_and_then_it_gives_up(self) -> None:
+		client = StreamClient()
+		client.is_open = lambda: True
+		lost, hung = [], []
+		client.frame_lost.connect(lost.append)
+		client.hung.connect(lambda: hung.append(1))
+
+		def wait(seconds : float) -> None:
+			client.gate.offer(b'frame')
+			client.gate.sent_at -= seconds
+			client.check_answer()
+		# models may still load
+		client.loading_since = 0.0
+		wait(stream_client.ANSWER_SECONDS + 1)
+		self.assertEqual(lost, [])
+		wait(stream_client.LOADING_SECONDS)
+		self.assertEqual(lost, [ True ])
+		self.assertFalse(client.gate.in_flight)
+		client.loading_since = None
+		for _ in range(stream_client.LOST_LIMIT):
+			self.assertEqual(hung, [])
+			wait(stream_client.ANSWER_SECONDS + 1)
+		self.assertEqual((lost, hung), ([ True, False, False ], [ 1 ]))
+
+	def test_a_slow_computer_gets_longer(self) -> None:
+		client = StreamClient()
+		client.is_open = lambda: True
+		client.last_elapsed = 10.0
+		client.gate.offer(b'frame')
+		client.gate.sent_at -= stream_client.ANSWER_SECONDS + 1
+		client.check_answer()
+		self.assertTrue(client.gate.in_flight)
+
+
+class WebcamLeftTest(unittest.TestCase):
+	def test_models_go_only_when_nobody_uses_them(self) -> None:
+		for visible, preloading, freed in [ (True, True, False), (False, False, False), (False, True, True) ]:
+			page = mock.Mock(preloading = preloading, models_freed = False)
+			page.isVisible.return_value = visible
+			WebcamPage.free_models(page)
+			self.assertEqual((page.models_freed, page.server.stop.called), (freed, freed))
+
+
+class MonitorPauseTest(unittest.TestCase):
+	def test_it_stops_while_nobody_looks(self) -> None:
+		monitor = SystemMonitor(mock.Mock())
+		cleared = []
+		monitor.stopped.connect(lambda: cleared.append(1))
+		monitor.wanted = True
+		process = monitor.process = mock.Mock()
+		process.state.return_value = QProcess.ProcessState.NotRunning
+		monitor.set_paused(True)
+		monitor.end_process()
+		self.assertIsNone(monitor.process)
+		self.assertEqual(cleared, [])
+		monitor.start()
+		self.assertIsNone(monitor.process)
+		with mock.patch.object(monitor, 'start') as start:
+			monitor.set_paused(False)
+			start.assert_called_once()
 
 
 class ClearResultsTest(unittest.TestCase):

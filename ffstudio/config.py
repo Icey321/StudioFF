@@ -3,7 +3,7 @@ import json
 import os
 import shutil
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ffstudio.platforms import data_root
 
@@ -17,6 +17,9 @@ SCHEMA_FILE = os.path.join(DATA_DIR, 'schema.json')
 PREVIEW_DIR = os.path.join(DATA_DIR, 'preview')
 # preview frames go to facefusion as jpg, which reads and writes about 0.3 s faster than png, at a quality the eye cannot tell apart
 PREVIEW_IMAGE_QUALITY = 95
+# a copy of the settings file per day it was used, the newest few are kept
+BACKUP_FOLDER = 'backups'
+BACKUP_DAYS = 5
 # copies of avif, heic, jfif and flash video files, see media.usable_path
 CONVERTED_DIR = os.path.join(DATA_DIR, 'converted')
 # the faces cut out of source photos that show several, see media.split_faces
@@ -146,6 +149,13 @@ class AppConfig:
 		self.data : Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
 		# false when a settings file was there but could not be read, save then moves it aside instead of writing over it
 		self.loaded = True
+		# whether the settings came from the settings file itself, not from a backup or the defaults
+		self.from_file = False
+		# the day of the backup the settings came from when the file could not be read
+		self.restored_day = ''
+		# what the settings file holds since the last save, and the day its backup was made
+		self.written = ''
+		self.backup_day = ''
 		# whether the last save did not get through, and who is told when saving starts to fail
 		self.save_failed = False
 		self.on_save_failed : Optional[Callable[[], None]] = None
@@ -163,10 +173,51 @@ class AppConfig:
 				if not isinstance(stored, dict):
 					raise ValueError('not a settings object')
 				self.data.update(rename_options(self.unsaved() or stored))
+				self.from_file = True
 				return
 			except (OSError, ValueError):
 				time.sleep(0.2)
 		self.loaded = False
+		self.restore_backup()
+
+	@staticmethod
+	def backup_names() -> List[str]:
+		"""the backups, oldest first"""
+		try:
+			return sorted(name for name in os.listdir(os.path.join(os.path.dirname(CONFIG_FILE), BACKUP_FOLDER)) if name.startswith('config-') and name.endswith('.json'))
+		except OSError:
+			return []
+
+	def restore_backup(self) -> None:
+		"""the settings of the newest backup that can be read, in place of a settings file that can not"""
+		for name in reversed(self.backup_names()):
+			try:
+				with open(os.path.join(os.path.dirname(CONFIG_FILE), BACKUP_FOLDER, name), encoding = 'utf-8') as backup_file:
+					stored = json.load(backup_file)
+			except (OSError, ValueError):
+				continue
+			if isinstance(stored, dict):
+				self.data.update(rename_options(stored))
+				self.restored_day = name[len('config-'):-len('.json')]
+				return
+
+	def keep_backup(self) -> None:
+		"""copies the settings file before the first save of a day writes over it"""
+		day = time.strftime('%Y-%m-%d')
+		if day == self.backup_day or not os.path.isfile(CONFIG_FILE):
+			return
+		self.backup_day = day
+		folder = os.path.join(os.path.dirname(CONFIG_FILE), BACKUP_FOLDER)
+		backup = os.path.join(folder, 'config-%s.json' % day)
+		try:
+			if not os.path.isfile(backup):
+				os.makedirs(folder, exist_ok = True)
+				shutil.copyfile(CONFIG_FILE, backup)
+			for name in self.backup_names()[:-BACKUP_DAYS]:
+				os.remove(os.path.join(folder, name))
+		except OSError:
+			# the settings themselves are still saved
+			pass
 
 	@staticmethod
 	def unsaved() -> Optional[Dict[str, Any]]:
@@ -191,6 +242,12 @@ class AppConfig:
 			self.on_save_failed()
 		return saved
 
+	def save_if_changed(self) -> bool:
+		"""the autosave: writes only when something is different from what the file holds"""
+		if not self.save_failed and json.dumps(self.data, indent = 1) == self.written:
+			return True
+		return self.save(attempts = 3)
+
 	def write(self, attempts : int) -> bool:
 		# another program, a virus scanner say, can hold the file for a moment, as in load
 		for attempt in range(attempts):
@@ -208,10 +265,13 @@ class AppConfig:
 		if not self.loaded and os.path.exists(CONFIG_FILE):
 			os.replace(CONFIG_FILE, os.path.join(DATA_DIR, time.strftime('config.unread-%Y%m%d-%H%M%S.json')))
 			self.loaded = True
+		self.keep_backup()
 		temp_file = CONFIG_FILE + '.tmp'
+		text = json.dumps(self.data, indent = 1)
 		with open(temp_file, 'w', encoding = 'utf-8') as config_file:
-			json.dump(self.data, config_file, indent = 1)
+			config_file.write(text)
 		os.replace(temp_file, CONFIG_FILE)
+		self.written = text
 
 	def get(self, key : str, fallback : Any = None) -> Any:
 		return self.data.get(key, fallback)

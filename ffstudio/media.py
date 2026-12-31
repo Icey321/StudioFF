@@ -3,13 +3,14 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from functools import lru_cache
 from math import gcd
 from typing import List, Optional, Tuple
 
 import cv2
 import numpy
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QImage, QImageReader, QPixmap
 
 from ffstudio.environment import CREATE_NO_WINDOW
 
@@ -23,6 +24,19 @@ AUDIO_EXTENSIONS = { '.aac', '.flac', '.m4a', '.mp3', '.ogg', '.opus', '.wav' }
 # the see-through parts of an animated webp, kept as a gray video beside its video copy
 ALPHA_SUFFIX = '.alpha.mp4'
 CONVERTED_EXTENSIONS = { '.avif': '.png', '.heic': '.png', '.heif': '.png', '.jfif': '.jpg', '.flv': '.mkv', '.f4v': '.mkv' }
+
+
+# the videos of this many gifs are kept while StudioFF is open
+GIF_VIDEOS = 5
+
+
+def mark_used(path : str) -> None:
+	"""notes that a kept file or folder is still used, cleanup.py removes those that were not for long"""
+	try:
+		if time.time() - os.path.getmtime(path) > 24 * 60 * 60:
+			os.utime(path, None)
+	except OSError:
+		pass
 
 
 def extension(path : str) -> str:
@@ -90,6 +104,7 @@ def split_faces(path : str, faces : List[dict]) -> List[Tuple[str, int]]:
 	# a folder per photo and version, so two beach.jpg files in different folders do not meet
 	folder = os.path.join(SOURCE_FACES_DIR, hashlib.sha1(('%s|%f' % (os.path.abspath(path), modified)).encode()).hexdigest()[:16])
 	os.makedirs(folder, exist_ok = True)
+	mark_used(folder)
 	name = os.path.splitext(os.path.basename(path))[0]
 	largest = sorted(faces, key = lambda face: face.get('position', 0))[:SPLIT_FACES_LIMIT]
 	crops = []
@@ -121,6 +136,7 @@ def usable_path(path : str) -> str:
 	with CONVERT_LOCK:
 		if os.path.isfile(copy_path):
 			write_original_note(folder, path)
+			mark_used(folder)
 			return copy_path
 		os.makedirs(folder, exist_ok = True)
 		if not make_copy(path, copy_path):
@@ -359,6 +375,28 @@ def read_image(path : str) -> Optional[numpy.ndarray]:
 		return None
 
 
+def image_size(path : str) -> Optional[Tuple[int, int]]:
+	"""width and height from the start of the file, without reading the picture. None when that does not tell"""
+	reader = QImageReader(path)
+	reader.setDecideFormatFromContent(True)
+	size = reader.size()
+	return (size.width(), size.height()) if size.isValid() else None
+
+
+def read_small_image(path : str, size : int) -> Optional[numpy.ndarray]:
+	"""the picture for a thumbnail of this size: a big jpeg is read at a half, a quarter or an eighth, which is far quicker,
+	and stays at least twice as big as asked for so it scales down cleanly"""
+	whole = image_size(path)
+	ratio = max(whole) / size if whole else 0
+	for share, flag in [ (8, cv2.IMREAD_REDUCED_COLOR_8), (4, cv2.IMREAD_REDUCED_COLOR_4), (2, cv2.IMREAD_REDUCED_COLOR_2) ]:
+		if ratio >= 2 * share:
+			try:
+				return cv2.imdecode(numpy.fromfile(path, dtype = numpy.uint8), flag)
+			except (OSError, ValueError, cv2.error):
+				return None
+	return read_image(path)
+
+
 def write_image(path : str, frame : numpy.ndarray) -> bool:
 	success, data = cv2.imencode(extension(path) or '.png', frame)
 	if success:
@@ -471,19 +509,34 @@ def gif_as_video(ffmpeg : str, path : str, work_dir : str) -> Optional[str]:
 		return make_gif_video(ffmpeg, path, work_dir, video_path)
 
 
+def drop_old_gif_videos(work_dir : str, kept : int) -> None:
+	videos = []
+	for name in os.listdir(work_dir):
+		if name.startswith('gif_') and name.endswith('.mp4'):
+			try:
+				videos.append((os.path.getmtime(os.path.join(work_dir, name)), os.path.join(work_dir, name)))
+			except OSError:
+				pass
+	for _, path in sorted(videos, reverse = True)[kept:]:
+		try:
+			os.remove(path)
+		except OSError:
+			# still open somewhere, the next gif tries again
+			pass
+
+
 def make_gif_video(ffmpeg : str, path : str, work_dir : str, video_path : str) -> Optional[str]:
 	from ffstudio.gif_run import gif_to_video_args
 
 	if os.path.isfile(video_path):
+		try:
+			# the ones used last are kept
+			os.utime(video_path, None)
+		except OSError:
+			pass
 		return video_path
 	os.makedirs(work_dir, exist_ok = True)
-	# only the last gif is kept
-	for name in os.listdir(work_dir):
-		if name.startswith('gif_') and name.endswith('.mp4'):
-			try:
-				os.remove(os.path.join(work_dir, name))
-			except OSError:
-				pass
+	drop_old_gif_videos(work_dir, GIF_VIDEOS - 1)
 	temp_path = video_path + '.part.mp4'
 	try:
 		code = subprocess.run([ ffmpeg, '-hide_banner', '-loglevel', 'error', '-y' ] + gif_to_video_args(path, temp_path), capture_output = True, timeout = 120, creationflags = CREATE_NO_WINDOW).returncode
@@ -531,7 +584,7 @@ def read_facefusion_frame(path : str, frame_index : int, search_path : str, work
 
 
 def thumbnail(path : str, size : int = 96) -> QPixmap:
-	frame = read_frame(path)
+	frame = read_small_image(path, size) if media_kind(path) == 'image' else read_frame(path)
 	if frame is None:
 		return QPixmap()
 	height, width = frame.shape[:2]

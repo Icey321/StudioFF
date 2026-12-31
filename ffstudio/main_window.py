@@ -14,6 +14,8 @@ from ffstudio.widgets import PreviewView, beta_tag
 THEMES = { 'auto': Theme.AUTO, 'light': Theme.LIGHT, 'dark': Theme.DARK }
 DEFAULT_ACCENT = '#7c5cff'
 UPDATE_DOT_COLOR = QColor('#ff8c00')
+# unused files are removed this long after the window opened, once the start is over
+CLEANUP_DELAY = 20000
 
 
 def apply_theme(name : str, accents : Optional[Dict[str, str]] = None) -> None:
@@ -203,7 +205,33 @@ class MainWindow(FluentWindow):
 
 		session.notify.connect(self.show_notification)
 		session.schema_loading.connect(self.on_schema_loading)
+		session.autosave_timer.start()
 		QTimer.singleShot(300, self.startup)
+
+	def changeEvent(self, event) -> None:
+		super().changeEvent(event)
+		if event.type() == QEvent.Type.WindowStateChange:
+			self.pause_monitor()
+
+	def showEvent(self, event) -> None:
+		super().showEvent(event)
+		self.pause_monitor()
+
+	def hideEvent(self, event) -> None:
+		super().hideEvent(event)
+		self.pause_monitor()
+
+	def pause_monitor(self) -> None:
+		# events come before the window is built too
+		monitor = getattr(self, 'system_monitor', None)
+		if monitor:
+			monitor.set_paused(self.isMinimized() or not self.isVisible())
+
+	def clean_up_files(self) -> None:
+		"""removes old copies, source faces and people pictures nothing uses any more, off the ui thread"""
+		from ffstudio.cleanup import remove_unused, used_names
+		used = used_names(self.session.config.data)
+		self.session.background.run(lambda: remove_unused(used), lambda _: None)
 
 	def add_update_dot(self, page, tip : str) -> DotInfoBadge:
 		"""small orange dot on the top right of a page's side bar icon, hidden until an update is found"""
@@ -228,6 +256,11 @@ class MainWindow(FluentWindow):
 			self.system_monitor.stop()
 
 	def startup(self) -> None:
+		if self.session.config.restored_day:
+			self.show_notification('warning', 'Settings restored', 'The settings file could not be read, so StudioFF uses its backup from %s. The unreadable file is kept in the settings folder.' % self.session.config.restored_day)
+		# only settings read from their own file say for sure what is still used
+		if self.session.config.from_file:
+			QTimer.singleShot(CLEANUP_DELAY, self.clean_up_files)
 		from ffstudio.updater import read_update_result
 		update_result = read_update_result()
 		if update_result and update_result[0]:

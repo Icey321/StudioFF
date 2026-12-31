@@ -9,9 +9,10 @@ import threading
 import time
 import traceback
 import uuid
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from ffstudio import FACEFUSION_MANAGEMENT
 from ffstudio.config import APP_DIR, DATA_DIR, PREVIEW_DIR, SCHEMA_FILE, AppConfig
@@ -23,6 +24,10 @@ from ffstudio.schema import Schema, build_option_args, effective_option_values, 
 MINIMUM_PYTHON = (3, 13)
 # the installed facefusion commit is asked for per output in a list, it is read again after this long
 COMMIT_SECONDS = 2
+# changed settings are written this often, besides at every run and when StudioFF closes
+AUTOSAVE_SECONDS = 30
+# the frames read for previews that are kept, one for Studio and one for Batch
+RUN_FRAMES = 2
 # facefusion's video content check reports its running result as "rate = <percent>", above 10 the target is blocked
 CONTENT_RATE_PATTERN = re.compile(r'rate = ([\d.]+)')
 CONTENT_RATE_LIMIT = 10.0
@@ -90,6 +95,37 @@ def folder_is_writable(folder : str) -> bool:
 		return False
 
 
+def is_number(value : Any) -> bool:
+	try:
+		float(value)
+		return not isinstance(value, bool)
+	except (TypeError, ValueError):
+		return False
+
+
+def checked_value(option : Dict[str, Any], value : Any) -> Any:
+	"""a stored value as the option can take it: a list keeps the choices the installed facefusion still has. the default in
+	place of a list with none of them left, or of a value of another kind"""
+	default = option.get('default')
+	default = list(default) if isinstance(default, list) else default
+	numbers = option.get('type') in [ 'int', 'float' ]
+	if not option.get('multiple'):
+		return default if isinstance(value, (list, dict)) or numbers and value is not None and not is_number(value) else value
+	if value is None or value == []:
+		return value
+	if not isinstance(value, list):
+		return default
+	if option.get('choices'):
+		choices = [ str(choice) for choice in option.get('choices') ]
+		return [ item for item in value if str(item) in choices ] or default
+	if numbers and not all(is_number(item) for item in value):
+		return default
+	# a padding or a color has one number per side or channel
+	if option.get('range') and isinstance(default, list) and len(value) != len(default):
+		return default
+	return value
+
+
 def load_values(schema : Optional[Schema], stored : Dict[str, Any]) -> Dict[str, Any]:
 	"""a value for every option, the stored one unless it no longer exists in the installed facefusion"""
 	values : Dict[str, Any] = {}
@@ -107,7 +143,7 @@ def load_values(schema : Optional[Schema], stored : Dict[str, Any]) -> Dict[str,
 			values['processors'] = list(schema.options.get('processors', {}).get('default') or [])
 		for dest in list(values):
 			resolved = schema.resolve(dest, values)
-			value = values.get(dest)
+			value = values[dest] = checked_value(resolved, values.get(dest))
 			if resolved.get('choices') and value is not None and not resolved.get('multiple'):
 				if str(value) not in [ str(choice) for choice in resolved.get('choices') ]:
 					values[dest] = resolved.get('default')
@@ -202,6 +238,12 @@ class Session(QObject):
 		# the gifs whose video is being made, with what waits for it, and the ones it could not be made of
 		self.gif_waiting : Dict[str, List[Tuple[Callable[[], None], Optional[Callable[[], bool]]]]] = {}
 		self.gif_failed : set = set()
+		# the last frames read for previews by run_frame_key, and what waits for one that is being read
+		self.run_frames : 'OrderedDict[tuple, Any]' = OrderedDict()
+		self.frame_waiting : Dict[tuple, List[Tuple[Callable[[], None], Optional[Callable[[], bool]]]]] = {}
+		self.autosave_timer = QTimer(self)
+		self.autosave_timer.setInterval(AUTOSAVE_SECONDS * 1000)
+		self.autosave_timer.timeout.connect(self.autosave)
 		# the installed facefusion commit and when it was read
 		self.commit = ''
 		self.commit_read = float('-inf')
@@ -265,7 +307,11 @@ class Session(QObject):
 	def on_gif_video(self, path : str, video : str) -> None:
 		if not video:
 			self.gif_failed.add(path)
-		for then, wanted in self.gif_waiting.pop(path, []):
+		Session.call_waiting(self.gif_waiting.pop(path, []))
+
+	@staticmethod
+	def call_waiting(waiting : List[Tuple[Callable[[], None], Optional[Callable[[], bool]]]]) -> None:
+		for then, wanted in waiting:
 			try:
 				if not wanted or wanted():
 					then()
@@ -289,10 +335,12 @@ class Session(QObject):
 		"""the frame a preview runs on: a video or gif frame as facefusion itself reads it in a whole run, so the preview's
 		nsfw verdict matches the run's. the shown frame when that cannot be read, or when it comes out another shape,
 		such as a turned phone video that facefusion's reader would scramble"""
-		if media_kind(path) != 'video' or not os.path.isfile(self.python_path):
+		key = self.run_frame_key(path, frame_index)
+		if not key:
 			return shown_frame
-		search_path = create_process_environment(self.python_path).value('PATH')
-		frame = read_facefusion_frame(path, frame_index, search_path, GIF_VIDEO_DIR)
+		if key not in self.run_frames:
+			self.keep_run_frame(key, self.read_run_frame(path, frame_index))
+		frame = self.run_frames.get(key)
 		if frame is None:
 			return shown_frame
 		if shown_frame is not None:
@@ -301,9 +349,50 @@ class Session(QObject):
 				return shown_frame
 		return frame
 
+	def run_frame_key(self, path : str, frame_index : int) -> Optional[tuple]:
+		"""what run_frame keeps a frame under, None for a target it uses the shown frame of"""
+		if media_kind(path) != 'video' or not os.path.isfile(self.python_path):
+			return None
+		try:
+			return path, os.path.getmtime(path), frame_index
+		except OSError:
+			return None
+
+	def read_run_frame(self, path : str, frame_index : int) -> Optional[Any]:
+		return read_facefusion_frame(path, frame_index, create_process_environment(self.python_path).value('PATH'), GIF_VIDEO_DIR)
+
+	def keep_run_frame(self, key : tuple, frame : Optional[Any]) -> None:
+		self.run_frames[key] = frame
+		self.run_frames.move_to_end(key)
+		while len(self.run_frames) > RUN_FRAMES:
+			self.run_frames.popitem(last = False)
+
+	def run_frame_ready(self, path : str, frame_index : int) -> bool:
+		"""whether run_frame answers at once, rather than run ffmpeg on the ui thread"""
+		key = self.run_frame_key(path, frame_index)
+		return not key or key in self.run_frames
+
+	def prepare_run_frame(self, path : str, frame_index : int, then : Callable[[], None], wanted : Optional[Callable[[], bool]] = None) -> None:
+		"""calls then once run_frame answers at once, like prepare_facefusion_video"""
+		key = self.run_frame_key(path, frame_index)
+		if not key or key in self.run_frames:
+			then()
+			return
+		if key in self.frame_waiting:
+			if then not in [ waiting for waiting, _ in self.frame_waiting[key] ]:
+				self.frame_waiting[key].append((then, wanted))
+			return
+		self.frame_waiting[key] = [ (then, wanted) ]
+		self.background.run(lambda: self.read_run_frame(path, frame_index), lambda frame: self.on_run_frame(key, frame))
+
+	def on_run_frame(self, key : tuple, frame : Optional[Any]) -> None:
+		self.keep_run_frame(key, frame)
+		Session.call_waiting(self.frame_waiting.pop(key, []))
+
 	def check_python(self) -> Optional[str]:
 		# a gif that failed because ffmpeg was missing gets another try once the environment changes
 		self.gif_failed.clear()
+		self.run_frames.clear()
 		self.python_version = probe_python_version(self.python_path) if os.path.isfile(self.python_path) else None
 		return self.python_version
 
@@ -311,8 +400,17 @@ class Session(QObject):
 		return version_tuple(self.python_version) >= MINIMUM_PYTHON
 
 	def save(self, attempts : int = 5) -> None:
-		self.config.set('options', self.values)
+		self.store_options()
 		self.config.save(attempts)
+
+	def store_options(self) -> None:
+		# without facefusion's options there are no values, storing that would lose the saved ones
+		if self.schema:
+			self.config.set('options', self.values)
+
+	def autosave(self) -> None:
+		self.store_options()
+		self.config.save_if_changed()
 
 	# option values
 

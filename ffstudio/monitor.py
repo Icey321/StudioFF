@@ -23,6 +23,8 @@ METER_HEIGHT = 3
 METER_STOPS = [ (0.0, (46, 160, 67)), (0.5, (46, 160, 67)), (0.75, (232, 137, 12)), (1.0, (220, 38, 38)) ]
 RESTART_DELAY = 10000
 MAXIMUM_RESTARTS = 3
+# a window minimized for longer than this needs no readings
+PAUSE_DELAY = 5000
 
 
 def format_gigabytes(used : int, total : int) -> str:
@@ -115,13 +117,18 @@ class SystemMonitor(QObject):
 		self.restart_timer = QTimer(self)
 		self.restart_timer.setSingleShot(True)
 		self.restart_timer.timeout.connect(self.start)
+		self.paused = False
+		self.pause_timer = QTimer(self)
+		self.pause_timer.setSingleShot(True)
+		self.pause_timer.setInterval(PAUSE_DELAY)
+		self.pause_timer.timeout.connect(self.end_process)
 
 	def is_running(self) -> bool:
 		return self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning
 
 	def start(self) -> None:
 		self.wanted = True
-		if self.is_running() or not self.session.is_configured():
+		if self.paused or self.is_running() or not self.session.is_configured():
 			return
 		self.buffer = ''
 		self.process = QProcess(self)
@@ -135,6 +142,22 @@ class SystemMonitor(QObject):
 
 	def stop(self) -> None:
 		self.wanted = False
+		self.end_process()
+		self.stopped.emit()
+
+	def set_paused(self, paused : bool) -> None:
+		"""nobody sees the readings while the window is minimized or in the tray, the last ones stay until it is back"""
+		if paused == self.paused:
+			return
+		self.paused = paused
+		if paused:
+			self.pause_timer.start()
+		else:
+			self.pause_timer.stop()
+			if self.wanted:
+				self.start()
+
+	def end_process(self) -> None:
 		self.restart_timer.stop()
 		if self.process:
 			process, self.process = self.process, None
@@ -144,7 +167,6 @@ class SystemMonitor(QObject):
 				process.kill()
 				process.waitForFinished(2000)
 			process.deleteLater()
-		self.stopped.emit()
 
 	def restart(self) -> None:
 		"""after the facefusion folder or python changed"""

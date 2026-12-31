@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, QProcess, Signal
 
 from ffstudio.environment import CREATE_NO_WINDOW
 from ffstudio.output_name import clean_name
+from ffstudio.platforms import IS_WINDOWS
 
 # format: extension, video codec, quality flag with its high, medium and small value, more video arguments, audio arguments
 VIDEO_FORMATS : Dict[str, tuple] =\
@@ -38,6 +39,8 @@ LOSSLESS_AUDIO = [ 'wav', 'flac' ]
 QUALITIES = [ 'high', 'medium', 'small' ]
 AUDIO_RATES = { 'high': '320k', 'medium': '192k', 'small': '128k' }
 IMAGE_ARGS : Dict[str, List[str]] = { 'png': [], 'jpg': [ '-q:v', '2' ], 'webp': [ '-c:v', 'libwebp', '-quality', '90' ] }
+# the longest command given to ffmpeg as it is, a longer one gets its filters from a file
+COMMAND_LIMIT = 30000
 SCALE_FLAGS = 'flags=lanczos+accurate_rnd+full_chroma_int'
 # the transfer curves of hdr video, an iphone's is the second one
 HDR_TRANSFERS = [ 'smpte2084', 'arib-std-b67' ]
@@ -847,6 +850,19 @@ def audio_commands(job : Dict[str, Any], target : str) -> List[List[str]]:
 	return [ job_inputs(job) + extra + [ '-filter_complex', graph, '-map', '[a]', '-vn' ] + AUDIO_FORMATS[options.get('format')][1] + rate + [ target ] ]
 
 
+def is_too_long(args : List[str]) -> bool:
+	"""windows starts no program with more than 32767 characters of arguments, some are left for the rest of the command"""
+	return IS_WINDOWS and len(subprocess.list2cmdline(args)) > COMMAND_LIMIT
+
+
+def with_filter_file(args : List[str], path : str) -> List[str]:
+	"""the same command with its filters read from a file, which is written here"""
+	index = args.index('-filter_complex')
+	with open(path, 'w', encoding = 'utf-8') as filter_file:
+		filter_file.write(args[index + 1])
+	return args[:index] + [ '-/filter_complex', path ] + args[index + 2:]
+
+
 class Exporter(QObject):
 	"""runs a job's commands one after the other, next to whatever FaceFusion is doing"""
 	# 0 to 1, or -1 while it cannot be told
@@ -887,9 +903,12 @@ class Exporter(QObject):
 		self.started_at = time.monotonic()
 		try:
 			os.makedirs(os.path.dirname(output) if is_file else self.part, exist_ok = True)
-			self.folder = tempfile.mkdtemp(prefix = 'studioff-') if needs_folder(job) else ''
-			if self.folder:
+			long_steps = [ step for step, args in enumerate(self.commands) if is_too_long(args) and '-filter_complex' in args ]
+			self.folder = tempfile.mkdtemp(prefix = 'studioff-') if needs_folder(job) or long_steps else ''
+			if needs_folder(job):
 				write_files(job, self.folder)
+			for step in long_steps:
+				self.commands[step] = with_filter_file(self.commands[step], os.path.join(self.folder, 'filters%d.txt' % step))
 		except OSError as error:
 			self.clean_up()
 			self.finished.emit('', 'The save could not be prepared: %s' % (error.strerror or error))
