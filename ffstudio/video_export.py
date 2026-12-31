@@ -594,7 +594,9 @@ def build_graph(job : Dict[str, Any], size : tuple, fps : Optional[float], sound
 				graph.append('%s[c%d]xfade=transition=%s:duration=%.6f:offset=%.6f[x%d]' % (last, number, 'fadeblack' if join.get('style') == 'black' else 'fade', fade, length - fade, number))
 				last = '[x%d]' % number
 			if with_sound:
-				graph.append('%s[s%d]acrossfade=d=%.6f[y%d]' % (last_sound, number, fade, number))
+				# a sound that has all arrived before the fade begins makes acrossfade stop there and drop the rest, so it goes on with
+				# silence that is cut off after the clip. by samples, times are rounded and would drift
+				graph.append('[s%d]apad[e%d];%s[e%d]acrossfade=d=%.6f,atrim=end_sample=%d[y%d]' % (number, number, last_sound, number, fade, round((length + clip_seconds(clips[number]) - fade) * 48000), number))
 			last_sound = '[y%d]' % number
 			length += clip_seconds(clips[number]) - fade
 	elif len(clips) > 1:

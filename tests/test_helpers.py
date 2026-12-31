@@ -724,6 +724,16 @@ class VideoExportTest(unittest.TestCase):
 		pictures = dict(cut, kind = 'images', options = { 'format': 'png', 'every': 'all', 'size': None })
 		self.assertEqual(len(os.listdir(self.run_job(pictures, 'part frames'))), video_export.image_count(pictures, 'all'))
 
+	def test_fade_keeps_the_sound(self) -> None:
+		# ffmpeg dropped the sound from the fade on in about one of four runs, or all of it
+		options = { 'format': 'wav', 'quality': 'high' }
+		clips = [ self.clip((3, 10), (20, 21), (40, 60)), self.clip((30, 40), audio = False), self.clip((0, 20)) ]
+		for count in [ 2, 3 ]:
+			job = { 'kind': 'audio', 'options': options, 'clips': clips[:count], 'join': { 'style': 'fade', 'seconds': 0.5, 'fit': 'bars' } }
+			for number in range(15):
+				path = self.run_job(job, 'fade %d %d.wav' % (count, number))
+				self.assertAlmostEqual(self.length(path, 'a:0'), video_export.total_seconds(job), delta = 0.001)
+
 	def test_speed(self) -> None:
 		self.read_levels()
 		options = { 'format': 'mp4', 'quality': 'high', 'size': None, 'fps': None, 'sound': True, 'copy': False }
