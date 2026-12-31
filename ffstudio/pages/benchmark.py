@@ -90,6 +90,7 @@ class BenchmarkPage(QWidget):
 		self.grabbers : List[FrameGrabber] = []
 		self.grab_seconds : List[float] = []
 		self.frames : List[Any] = []
+		self.original_frames : List[Any] = []
 		self.frame_index = 0
 		self.frame_resolution = ''
 		self.frame_total = 0
@@ -224,8 +225,8 @@ class BenchmarkPage(QWidget):
 		form.addLayout(progress_row)
 		layout.addWidget(card)
 
-		# live: the test face, the swapped frames, the speed and a tile per resolution
-		self.live_card, live_layout = section_card('Live', 'Swapped frames appear when a resolution finishes, picked from the video FaceFusion just wrote. The dial shows the speed of the frame processing alone, so it reads higher than the results, which time the whole run.', content)
+		# live: the test face, the original and the swapped frames, the speed and a tile per resolution
+		self.live_card, live_layout = section_card('Live', 'The result appears when a resolution finishes, beside the same frame of the test video. The dial shows the speed of the frame processing alone, so it reads higher than the results, which time the whole run.', content)
 		media = QHBoxLayout()
 		media.setSpacing(14)
 		face_column = QVBoxLayout()
@@ -242,6 +243,16 @@ class BenchmarkPage(QWidget):
 		media.addWidget(arrow)
 		self.frame_view = FrameView(self.live_card)
 		media.addWidget(self.frame_view)
+		self.equals_label = SubtitleLabel('=', self.live_card)
+		self.equals_label.setTextColor('#0067c0', '#4cc2ff')
+		self.result_view = FrameView(self.live_card)
+		for widget in [ self.equals_label, self.result_view ]:
+			# keeps its room while hidden, so nothing moves when the first result comes in
+			policy = widget.sizePolicy()
+			policy.setRetainSizeWhenHidden(True)
+			widget.setSizePolicy(policy)
+			media.addWidget(widget)
+		self.show_result(False)
 		self.dial = SpeedDial(self.live_card)
 		media.addStretch(1)
 		media.addWidget(self.dial, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -437,6 +448,7 @@ class BenchmarkPage(QWidget):
 		self.timed_runs = { resolution: [] for resolution in resolutions }
 		self.grab_seconds = []
 		self.frames = []
+		self.original_frames = []
 		self.frame_index = 0
 		self.frame_resolution = ''
 		self.original_shown = False
@@ -453,8 +465,13 @@ class BenchmarkPage(QWidget):
 			self.tiles[resolution] = tile
 		self.face_view.set_frame(read_still(self.examples_path('source.jpg')))
 		self.frame_view.set_frame(QPixmap())
+		self.show_result(False)
 		self.show_original()
 		self.live_card.show()
+
+	def show_result(self, shown : bool) -> None:
+		self.equals_label.setVisible(shown)
+		self.result_view.setVisible(shown)
 
 	def show_original(self) -> None:
 		"""the untouched test video until the first swapped frames are ready, read again once the download put it there"""
@@ -465,7 +482,7 @@ class BenchmarkPage(QWidget):
 		if pixmap.isNull():
 			return
 		self.original_shown = True
-		self.frame_view.set_frame(pixmap, 'ORIGINAL', 'Test video  ·  swapped frames show when %s is done' % resolutions[0], ORIGINAL_COLOR)
+		self.frame_view.set_frame(pixmap, 'ORIGINAL', 'Test video  ·  result shows after %s' % resolutions[0], ORIGINAL_COLOR)
 
 	def run_position(self, run_index : int) -> Dict[str, Any]:
 		resolutions = self.run_settings.get('resolutions') or []
@@ -516,13 +533,13 @@ class BenchmarkPage(QWidget):
 				tile.set_state('estimate', 'estimate, exact at the end', fps = frame_total * len(times) / sum(times))
 			else:
 				tile.set_state('estimate', 'done')
-		grabber = FrameGrabber(output_path(resolution), resolution, parent = self)
+		grabber = FrameGrabber(output_path(resolution), self.examples_path('target-%s.mp4' % resolution), resolution, parent = self)
 		grabber.grabbed.connect(self.on_grabbed)
 		grabber.finished.connect(lambda grabber = grabber: self.grabbers.remove(grabber) if grabber in self.grabbers else None)
 		self.grabbers.append(grabber)
 		grabber.start()
 
-	def on_grabbed(self, resolution : str, images : List[Any], total : int) -> None:
+	def on_grabbed(self, resolution : str, images : List[Any], originals : List[Any], total : int) -> None:
 		grabber = self.sender()
 		if isinstance(grabber, FrameGrabber):
 			self.grab_seconds.append(grabber.seconds)
@@ -531,10 +548,12 @@ class BenchmarkPage(QWidget):
 		if not images:
 			return
 		self.frames = [ QPixmap.fromImage(image) for image in images ]
+		self.original_frames = [ QPixmap.fromImage(image) for image in originals ]
 		self.frame_resolution = resolution
 		self.frame_total = total
 		self.frame_index = -1
 		self.next_frame()
+		self.show_result(True)
 		self.slideshow.start()
 
 	def next_frame(self) -> None:
@@ -543,8 +562,10 @@ class BenchmarkPage(QWidget):
 		self.frame_index = (self.frame_index + 1) % len(self.frames)
 		step = max(1, self.frame_total // len(self.frames)) if self.frame_total else 1
 		number = self.frame_index * step + step // 2 + 1
-		caption = '%s result  ·  frame %d of %d' % (self.frame_resolution, number, self.frame_total) if self.frame_total else '%s result' % self.frame_resolution
-		self.frame_view.set_frame(self.frames[self.frame_index], '● SWAPPED', caption, SWAPPED_COLOR)
+		caption = '%s  ·  frame %d of %d' % (self.frame_resolution, number, self.frame_total) if self.frame_total else self.frame_resolution
+		self.result_view.set_frame(self.frames[self.frame_index], '● SWAPPED', caption, SWAPPED_COLOR)
+		if self.frame_index < len(self.original_frames):
+			self.frame_view.set_frame(self.original_frames[self.frame_index], 'ORIGINAL', caption, ORIGINAL_COLOR)
 
 	def describe_run(self) -> str:
 		"""which resolution and cycle the current run belongs to, warm mode adds an untimed warm up run per resolution"""
@@ -628,6 +649,7 @@ class BenchmarkPage(QWidget):
 		self.running = False
 		self.elapsed_timer.stop()
 		self.stop_button.setEnabled(False)
+		self.dial.finish()
 		self.remove_outputs()
 		if exit_code == 0 and self.rows:
 			self.progress.setValue(1000)

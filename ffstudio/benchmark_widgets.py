@@ -1,10 +1,10 @@
 """the benchmark page's live panel (speed dial, a tile per resolution, swapped frames)"""
 import math
 import os
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import cv2
-from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, QThread, Qt, Signal
+from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, QThread, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QSizePolicy, QWidget
 from qfluentwidgets import isDarkTheme, themeColor
@@ -14,6 +14,8 @@ from ffstudio.benchmark_results import colors
 
 GRAB_COUNT = 12
 GRAB_WIDTH = 640
+FRAME_WIDTH = 300
+FRAME_WIDTH_MIN = 140
 
 
 def rounded_clip(painter : QPainter, rect : QRectF, radius : float) -> None:
@@ -23,13 +25,15 @@ def rounded_clip(painter : QPainter, rect : QRectF, radius : float) -> None:
 
 
 class SpeedDial(QWidget):
-	"""a half circle gauge, the needle eases to each new value, the tick marks real time (30 fps)"""
+	"""a half circle gauge, the needle eases to each new value, the tick marks real time (30 fps), gray at 0 once a
+	benchmark is over"""
 
 	def __init__(self, parent : Optional[QWidget] = None) -> None:
 		super().__init__(parent)
 		self.setFixedSize(210, 160)
 		self._shown = 0.0
 		self.value : Optional[float] = None
+		self.over = False
 		self.top = 60.0
 		self.caption = 'fps while processing frames'
 		self.animation = QPropertyAnimation(self, b'shown', self)
@@ -48,12 +52,18 @@ class SpeedDial(QWidget):
 	def reset(self) -> None:
 		self.animation.stop()
 		self.value = None
+		self.over = False
 		self.top = 60.0
 		self._shown = 0.0
 		self.update()
 
+	def finish(self) -> None:
+		self.set_value(0.0)
+		self.over = True
+
 	def set_value(self, value : Optional[float]) -> None:
 		self.value = value
+		self.over = False
 		if value is not None:
 			# the scale only grows during a run, in steps of 30 so the real time tick stays readable
 			while value > self.top * 0.92:
@@ -65,6 +75,7 @@ class SpeedDial(QWidget):
 
 	def paintEvent(self, event) -> None:
 		palette = colors()
+		gray = color('#6b6b6b' if isDarkTheme() else '#a8a8a8')
 		painter = QPainter(self)
 		painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 		center = QPointF(self.width() / 2, 104)
@@ -75,15 +86,15 @@ class SpeedDial(QWidget):
 		painter.drawArc(arc, 0, 180 * 16)
 		share = max(0.0, min(1.0, self._shown / self.top))
 		if share > 0:
-			pen.setColor(themeColor())
+			pen.setColor(gray if self.over else themeColor())
 			painter.setPen(pen)
 			painter.drawArc(arc, 180 * 16, int(-180 * 16 * share))
 		# real time tick
 		tick = math.pi * (1 - REAL_TIME_FPS / self.top)
-		painter.setPen(QPen(color(palette.get('real_time')), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+		painter.setPen(QPen(gray if self.over else color(palette.get('real_time')), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
 		painter.drawLine(QPointF(center.x() + math.cos(tick) * (radius - 13), center.y() - math.sin(tick) * (radius - 13)), QPointF(center.x() + math.cos(tick) * (radius + 13), center.y() - math.sin(tick) * (radius + 13)))
 		angle = math.pi * (1 - share)
-		needle = color(palette.get('text'))
+		needle = gray if self.over else color(palette.get('text'))
 		painter.setPen(QPen(needle, 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
 		painter.drawLine(center, QPointF(center.x() + math.cos(angle) * (radius - 20), center.y() - math.sin(angle) * (radius - 20)))
 		painter.setPen(Qt.PenStyle.NoPen)
@@ -93,7 +104,7 @@ class SpeedDial(QWidget):
 		painter.setFont(make_font(21, True))
 		painter.drawText(QRectF(0, 112, self.width(), 30), int(Qt.AlignmentFlag.AlignCenter), '—' if self.value is None else '%.1f' % self._shown)
 		painter.setFont(make_font(8.5))
-		painter.setPen(color(palette.get('muted')))
+		painter.setPen(gray if self.over else color(palette.get('muted')))
 		painter.drawText(QRectF(0, 140, self.width(), 18), int(Qt.AlignmentFlag.AlignCenter), self.caption)
 
 
@@ -155,7 +166,7 @@ class ResolutionTile(QWidget):
 
 
 class FrameView(QWidget):
-	"""a picture with a corner badge and a caption strip, scaled to fill a 16:9 box"""
+	"""a picture with a corner badge and a caption strip, scaled to fill a 16:9 box that gets smaller in a narrow window"""
 
 	def __init__(self, parent : Optional[QWidget] = None, square : bool = False) -> None:
 		super().__init__(parent)
@@ -167,7 +178,17 @@ class FrameView(QWidget):
 		if square:
 			self.setFixedSize(132, 132)
 		else:
-			self.setFixedSize(round(224 * 16 / 9), 224)
+			self.setMinimumWidth(FRAME_WIDTH_MIN)
+			self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+			self.setFixedHeight(round(FRAME_WIDTH * 9 / 16))
+
+	def sizeHint(self) -> QSize:
+		return self.minimumSize() if self.square else QSize(FRAME_WIDTH, round(FRAME_WIDTH * 9 / 16))
+
+	def resizeEvent(self, event) -> None:
+		super().resizeEvent(event)
+		if not self.square:
+			self.setFixedHeight(round(self.width() * 9 / 16))
 
 	def set_frame(self, pixmap : QPixmap, badge : str = '', caption : str = '', badge_color : str = '#e5484d') -> None:
 		self.pixmap = pixmap
@@ -197,13 +218,15 @@ class FrameView(QWidget):
 			painter.drawText(rect, int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap), 'The test video shows here once\nFaceFusion has downloaded it.' if not self.square else 'Test face')
 		if self.caption:
 			font = make_font(8.5)
-			strip = QRectF(rect.left() + 8, rect.bottom() - 26, min(rect.width() - 16, QFontMetricsF(font).horizontalAdvance(self.caption) + 16), 20)
+			metrics = QFontMetricsF(font)
+			caption = metrics.elidedText(self.caption, Qt.TextElideMode.ElideRight, rect.width() - 32)
+			strip = QRectF(rect.left() + 8, rect.bottom() - 26, metrics.horizontalAdvance(caption) + 16, 20)
 			painter.setPen(Qt.PenStyle.NoPen)
 			painter.setBrush(QColor(0, 0, 0, 170))
 			painter.drawRoundedRect(strip, 4, 4)
 			painter.setPen(color('#ffffff'))
 			painter.setFont(font)
-			painter.drawText(strip, int(Qt.AlignmentFlag.AlignCenter), self.caption)
+			painter.drawText(strip, int(Qt.AlignmentFlag.AlignCenter), caption)
 		if self.badge:
 			font = make_font(8, True)
 			badge = QRectF(rect.left() + 8, rect.top() + 8, QFontMetricsF(font).horizontalAdvance(self.badge) + 16, 19)
@@ -226,13 +249,44 @@ def to_image(frame) -> QImage:
 	return QImage(rgb.data, width, height, width * 3, QImage.Format.Format_RGB888).copy()
 
 
-class FrameGrabber(QThread):
-	"""reads a few frames spread over a finished benchmark video, small, on one thread so FaceFusion keeps the rest"""
-	grabbed = Signal(str, list, int)
+def read_frames(path : str, count : int, total : int = 0) -> Tuple[List[QImage], int]:
+	"""a few frames spread over a video, small, and the video's frame total, a given total picks the frames another video of
+	that length would give"""
+	images : List[QImage] = []
+	if not os.path.isfile(path):
+		return images, total
+	try:
+		capture = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [ cv2.CAP_PROP_N_THREADS, 1 ])
+		if not total and capture.isOpened():
+			total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+		step = max(1, total // count) if total else 1
+		index = 0
+		while capture.isOpened() and len(images) < count:
+			if not capture.grab():
+				break
+			if index % step == step // 2:
+				success, frame = capture.retrieve()
+				if success:
+					height, width = frame.shape[:2]
+					if width > GRAB_WIDTH:
+						frame = cv2.resize(frame, (GRAB_WIDTH, round(height * GRAB_WIDTH / width)), interpolation = cv2.INTER_AREA)
+					images.append(to_image(frame))
+			index += 1
+		capture.release()
+	except Exception:
+		images = []
+	return images, total
 
-	def __init__(self, path : str, resolution : str, count : int = GRAB_COUNT, parent = None) -> None:
+
+class FrameGrabber(QThread):
+	"""reads a few frames of a finished benchmark video and the same ones of its original, on one thread so FaceFusion keeps
+	the rest"""
+	grabbed = Signal(str, list, list, int)
+
+	def __init__(self, path : str, original_path : str, resolution : str, count : int = GRAB_COUNT, parent = None) -> None:
 		super().__init__(parent)
 		self.path = path
+		self.original_path = original_path
 		self.resolution = resolution
 		self.count = count
 		self.seconds = 0.0
@@ -240,30 +294,10 @@ class FrameGrabber(QThread):
 	def run(self) -> None:
 		import time
 		started = time.perf_counter()
-		images : List[QImage] = []
-		total = 0
-		if os.path.isfile(self.path):
-			try:
-				capture = cv2.VideoCapture(self.path, cv2.CAP_FFMPEG, [ cv2.CAP_PROP_N_THREADS, 1 ])
-				total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) if capture.isOpened() else 0
-				step = max(1, total // self.count) if total else 1
-				index = 0
-				while capture.isOpened() and len(images) < self.count:
-					if not capture.grab():
-						break
-					if index % step == step // 2:
-						success, frame = capture.retrieve()
-						if success:
-							height, width = frame.shape[:2]
-							if width > GRAB_WIDTH:
-								frame = cv2.resize(frame, (GRAB_WIDTH, round(height * GRAB_WIDTH / width)), interpolation = cv2.INTER_AREA)
-							images.append(to_image(frame))
-					index += 1
-				capture.release()
-			except Exception:
-				images = []
+		images, total = read_frames(self.path, self.count)
+		originals = read_frames(self.original_path, self.count, total)[0] if images else []
 		self.seconds = time.perf_counter() - started
-		self.grabbed.emit(self.resolution, images, total)
+		self.grabbed.emit(self.resolution, images, originals, total)
 
 
 def read_still(path : str, frame_index : int = 40) -> QPixmap:
