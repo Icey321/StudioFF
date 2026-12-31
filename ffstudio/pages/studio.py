@@ -22,8 +22,8 @@ from ffstudio.media import VideoReader, animation_extension, browse_dir, is_anim
 from ffstudio.nsfw import BLOCKED_STATUS, NsfwDialog, describe_result, link_label, nsfw_link, show_blocked_bar
 from ffstudio.option_panel import FavoritesPanel, OptionPanel
 from ffstudio.option_widgets import FILTER_OPTIONS, KEEP_VALUE, setting_locks, unused_locks
-from ffstudio.output_name import AUTOMATIC_TEMPLATE, NAME_EXAMPLES, NAME_TAGS, build_output, build_output_path, unknown_tags
-from ffstudio.platforms import show_in_folder
+from ffstudio.output_name import AUTOMATIC_TEMPLATE, NAME_EXAMPLES, NAME_TAGS, build_output, build_output_path, is_untouched, output_stamp, replaced_original, same_file, unknown_tags, without_output
+from ffstudio.platforms import drive_is_off, show_in_folder
 from ffstudio.presets import PresetBar
 from ffstudio.session import CONTENT_RESULT_PREFIX, Session, folder_is_writable
 from ffstudio.widgets import DisabledToolTipFilter, DriveLabel, FacePicker, GroupChip, PreviewView, ProcessorArea, ProcessorButton, Splitter, StageBar, StatusLabel, Thumbnail, MAIN_BAR_HEIGHT, is_streamed, overall_ratio, stage_name, add_edit_button, attach_landmarks_cycle, collect_drop_paths, guard_wheel, landmarks_mode, with_drive_bar
@@ -227,6 +227,14 @@ def run_tag_values(session : Session) -> Dict[str, str]:
 	}
 
 
+def put_back_in_place(shown : list, away : List[tuple]) -> list:
+	"""a list with the (index, item) pairs that were left out of it back at their places, the lowest index first"""
+	merged = list(shown)
+	for index, item in away:
+		merged.insert(min(index, len(merged)), item)
+	return merged
+
+
 class SourceSelection:
 	"""the sources behind a SourceCard: which there are, which are used and what they are called
 
@@ -267,8 +275,27 @@ class SourceSelection:
 		last_start = self.session.start_number - 1
 		removed = [ dict(entry, start = entry.get('start', last_start)) for entry in config.get(removed_key) or [] ]
 		self.removed_sources : List[dict] = [ entry for entry in removed if entry.get('start') >= last_start and entry.get('path') not in self.source_paths and os.path.exists(entry.get('path') or '') ]
+		self.keep_away_sources()
 		self.prune_groups()
 		self.source_anchor = ''
+
+	def keep_away_sources(self) -> None:
+		"""sources on a drive that is not connected now do not show, but store_sources writes them back with their place, name,
+		use and groups, so they are there again at the first start with the drive"""
+		paths_key, unused_key, names_key, groups_key, _ = self.SOURCE_KEYS
+		config, known = self.session.config, {}
+		self.away_sources : List[Tuple[int, str]] = [ (index, path) for index, path in enumerate(config.get(paths_key) or []) if path not in self.source_paths and drive_is_off(path, known) ]
+		away = { path for _, path in self.away_sources }
+		self.away_unused : List[str] = [ path for path in config.get(unused_key) or [] if path in away ]
+		self.away_names : Dict[str, str] = { path: name for path, name in (config.get(names_key) or {}).items() if path in away }
+		groups = [ dict(group, paths = [ path for path in group.get('paths') or [] if path in away ]) for group in config.get(groups_key) or [] ]
+		self.away_groups : List[dict] = [ group for group in groups if group.get('paths') ]
+
+	def with_away_groups(self) -> List[dict]:
+		"""the groups with their faces on drives that are off"""
+		away = { group.get('id'): group for group in self.away_groups }
+		groups = [ dict(group, paths = list(dict.fromkeys((group.get('paths') or []) + away.pop(group.get('id'), {}).get('paths', [])))) for group in self.source_groups ]
+		return groups + list(away.values())
 
 	def copy_studio_sources(self) -> None:
 		"""the Copy Faces from Studio button of Batch and Webcam: adds the Studio page's sources with their names and which are used"""
@@ -286,10 +313,13 @@ class SourceSelection:
 
 	def store_sources(self) -> None:
 		paths_key, unused_key, names_key, groups_key, removed_key = self.SOURCE_KEYS
-		self.session.config.set(paths_key, self.source_paths)
-		self.session.config.set(unused_key, self.unused_sources)
-		self.session.config.set(names_key, self.source_names)
-		self.session.config.set(groups_key, self.source_groups)
+		# one that was added again since, its drive is back, goes by what the page shows
+		away = [ (index, path) for index, path in self.away_sources if path not in self.source_paths ]
+		away_paths = [ path for _, path in away ]
+		self.session.config.set(paths_key, put_back_in_place(self.source_paths, away))
+		self.session.config.set(unused_key, self.unused_sources + [ path for path in self.away_unused if path in away_paths ])
+		self.session.config.set(names_key, dict({ path: name for path, name in self.away_names.items() if path in away_paths }, **self.source_names))
+		self.session.config.set(groups_key, self.with_away_groups())
 		self.session.config.set(removed_key, self.removed_sources[:self.REMOVED_SOURCES_LIMIT])
 
 	def prune_groups(self) -> None:
@@ -315,9 +345,10 @@ class SourceSelection:
 		paths = self.used_images()
 		if len(paths) < 2:
 			return
-		names = { group.get('name') for group in self.source_groups }
+		known = self.with_away_groups()
+		names = { group.get('name') for group in known }
 		number = next(number for number in range(1, len(names) + 2) if 'Group %d' % number not in names)
-		group_id = max([ int(group.get('id') or 0) for group in self.source_groups ] + [ 0 ]) + 1
+		group_id = max([ int(group.get('id') or 0) for group in known ] + [ 0 ]) + 1
 		self.source_groups.append({ 'id': group_id, 'name': 'Group %d' % number, 'paths': paths })
 		self.store_sources()
 		self.source_card.refresh_groups()
@@ -334,6 +365,7 @@ class SourceSelection:
 	def remove_group(self, group_id : int) -> None:
 		"""ungroups, the faces stay"""
 		self.source_groups = [ group for group in self.source_groups if group.get('id') != group_id ]
+		self.away_groups = [ group for group in self.away_groups if group.get('id') != group_id ]
 		self.store_sources()
 		self.source_card.refresh_groups()
 		# a person mapped to the group is left unchanged now, which changes the run
@@ -1849,7 +1881,9 @@ class StudioPage(SourceSelection, QWidget):
 			return
 		path, replaces = self.build_output()
 		notes = [ 'automatic name, click the tag button to build your own' ] if not template.strip() else []
-		if replaces:
+		if replaces and replaced_original(path, [ self.target_path ] + self.active_sources()):
+			notes.append('this is one of the files you are using, choose another name or folder')
+		elif replaces:
 			notes.append('replaces the existing file, add {n} to keep both')
 		unknown = unknown_tags(template)
 		if unknown:
@@ -1971,14 +2005,23 @@ class StudioPage(SourceSelection, QWidget):
 		if not folder_is_writable(os.path.dirname(output_path)):
 			self.session.notify.emit('error', 'Cannot save to this folder', 'StudioFF cannot save to %s. Choose another output folder, such as Videos or Documents.' % os.path.dirname(output_path))
 			return
+		original = replaced_original(output_path, [ self.target_path ] + self.active_sources())
+		if original:
+			self.session.notify.emit('error', 'This would replace your original', 'The result would be saved over %s, which this run uses. Choose another file name or output folder.' % os.path.basename(original))
+			return
 		info = { 'target': self.target_path, 'trim_start': int(self.session.values.get('media_start') or 0), 'tag': self.run_tag(False) }
 		made = self.known_output(info.get('tag'))
+		replaces = os.path.isfile(output_path)
 		if made:
-			box = MessageBox('Already Made', '%s was made with these settings already. Make it again?' % os.path.basename(made.get('output')), self.window())
+			remade = replaces and same_file(made.get('output'), output_path)
+			box = MessageBox('Already Made', '%s was made with these settings already. Make it again?%s' % (os.path.basename(made.get('output')), ' The new one replaces it.' if remade else ''), self.window())
 			box.yesButton.setText('Make Again')
 			box.cancelButton.setText('Cancel')
 			if not box.exec():
 				return
+			replaces = replaces and not remade
+		if replaces and not self.confirm_replace(output_path):
+			return
 		passes = self.mapping_passes()
 		if passes:
 			# a gif's passes run on the video facefusion gets of it, the last step turns the result back into a gif
@@ -2010,6 +2053,13 @@ class StudioPage(SourceSelection, QWidget):
 		if not self.launch_whole_run():
 			self.whole_run = None
 			self.end_clock(False)
+
+	def confirm_replace(self, output_path : str) -> bool:
+		"""asks before the result replaces a file that is already there"""
+		box = MessageBox('Replace the existing file?', '%s is already in the output folder and this run would replace it.\n\nAdd {n} to the file name to keep both.' % os.path.basename(output_path), self.window())
+		box.yesButton.setText('Replace')
+		box.cancelButton.setText('Cancel')
+		return bool(box.exec())
 
 	def launch_whole_run(self) -> bool:
 		run = self.whole_run
@@ -2267,18 +2317,23 @@ class StudioPage(SourceSelection, QWidget):
 		return copy
 
 	def known_output(self, tag : Optional[str]) -> Optional[dict]:
-		"""the output Start made with these settings, while its file is still there"""
-		entry = (self.session.config.get('studio_finished') or {}).get(tag) if tag else None
-		if isinstance(entry, dict) and os.path.isfile(entry.get('output') or ''):
-			return entry
-		return None
+		"""the output Start made with these settings, while its file is still there and nothing was written over it"""
+		remembered = self.session.config.get('studio_finished') or {}
+		entry = remembered.get(tag) if tag else None
+		if not isinstance(entry, dict) or not is_untouched(entry):
+			return None
+		if not entry.get('stamp'):
+			# remembered before stamps were kept: of several at one path only the last one made is what the file holds
+			last = next((key for key, other in reversed(list(remembered.items())) if isinstance(other, dict) and other.get('output') == entry.get('output')), tag)
+			return entry if last == tag else None
+		return entry
 
 	def remember_output(self, tag : Optional[str], path : str, info : dict) -> None:
 		if not tag:
 			return
-		remembered = dict(self.session.config.get('studio_finished') or {})
+		remembered = without_output(self.session.config.get('studio_finished') or {}, path)
 		remembered.pop(tag, None)
-		remembered[tag] = { 'output': path, 'trim_start': info.get('trim_start', 0), 'target': info.get('target') or '' }
+		remembered[tag] = { 'output': path, 'stamp': output_stamp(path), 'trim_start': info.get('trim_start', 0), 'target': info.get('target') or '' }
 		while len(remembered) > STUDIO_FINISHED:
 			remembered.pop(next(iter(remembered)))
 		self.session.config.set('studio_finished', remembered)
@@ -2817,8 +2872,9 @@ class StudioPage(SourceSelection, QWidget):
 		else:
 			maps.pop(self.target_path, None)
 			shutil.rmtree(people_dir(self.target_path), ignore_errors = True)
-		# a target that is gone takes its mapping along
-		maps = { path: value for path, value in maps.items() if os.path.exists(path) }
+		# a target that is gone takes its mapping along, one on a drive that is not connected keeps it
+		known : Dict[str, bool] = {}
+		maps = { path: value for path, value in maps.items() if drive_is_off(path, known) or os.path.exists(path) }
 		self.session.config.set('face_maps', maps)
 		# redraws the face boxes, they carry the names
 		self.schedule_face_scan()
@@ -3168,7 +3224,7 @@ class StudioPage(SourceSelection, QWidget):
 					values['reference_match_distance'] = PREVIEW_MAP_DISTANCE
 			elif item.get('many'):
 				# everyone mapped, nobody filtered out, like the reference runs that never filter
-				values.update({ 'face_selector_mode': 'many', 'face_selector_gender': None, 'face_selector_race': None, 'face_selector_age_start': None, 'face_selector_age_end': None })
+				values.update({ 'face_selector_mode': 'many', 'face_selector_genders': None, 'face_selector_races': None, 'face_selector_age_start': None, 'face_selector_age_end': None })
 			else:
 				values.update({ 'face_selector_mode': 'reference', 'reference_frame_index': item.get('frame') if chain.get('video') else 0, 'reference_face_position': item.get('position'), 'reference_match_distance': item.get('distance') })
 			if kind == 'base':

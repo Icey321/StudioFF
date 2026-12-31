@@ -9,8 +9,8 @@ BETA_BRANCH = 'main'
 # False hides installing FaceFusion and checking or switching its version (Nik, 2026-11-07, for now). True brings them back
 FACEFUSION_MANAGEMENT = False
 # the facefusion v4 commit this release was tested with, Setup offers to switch to it. raise it after testing a newer one
-TESTED_FACEFUSION_COMMIT = 'df9af394e9a05400ab6bedaae699223fe696fbf4'
-TESTED_FACEFUSION_DATE = '2026-12-25'
+TESTED_FACEFUSION_COMMIT = '3f1d1afc2e523f23983bbcfeeeab8851a5de5e94'
+TESTED_FACEFUSION_DATE = '2026-12-30'
 
 # Get Latest Beta writes the commit it installed here (first line, then its date). a release has no such file, and
 # installing one replaces the ffstudio folder as a whole, so the file goes with the beta

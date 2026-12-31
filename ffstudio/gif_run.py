@@ -14,7 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
-from typing import Callable, List
+from typing import Callable, List, Optional, Tuple
 
 
 def run_ffmpeg(ffmpeg : str, args) -> int:
@@ -67,23 +67,54 @@ def video_to_animation(ffmpeg : str, video_path : str, output_path : str, target
 	"""turns facefusion's video back into a looping gif or animated webp, cropped to the size of the target"""
 	webp_output = output_path.lower().endswith('.webp')
 	print('Converting result to ' + ('animated WebP' if webp_output else 'GIF'), flush = True)
-	width, height = probe_size(ffmpeg, target_path)
-	# facefusion may round the size down, so never crop wider or taller than the frame
-	crop = 'crop=min(iw\\,%d):min(ih\\,%d):0:0,' % (width, height) if width and height else ''
+	size = result_size(probe_size(ffmpeg, target_path), probe_size(ffmpeg, video_path), target_path.lower().endswith('.gif'))
+	# exact, or ffmpeg rounds an odd size down
+	crop = 'crop=%d:%d:0:0:exact=1,' % size if size else ''
+	# the see-through parts have the target's size, the result can be bigger or smaller
+	alpha_scale = 'scale=%d:%d,' % size if size else ''
+	# written beside the video first, so a run that is stopped here leaves no half finished file under the output's name
+	temp_path = os.path.join(os.path.dirname(os.path.abspath(video_path)), 'animation_result' + os.path.splitext(output_path)[1])
 	# media.animation_to_video keeps the see-through parts of an animated webp in a second video beside the copy
 	alpha_path = target_path + '.alpha.mp4'
 	if webp_output and os.path.isfile(alpha_path):
-		encode_args = [ '-i', alpha_path, '-filter_complex', '[0:v]' + crop + 'format=rgb24[c];[1:v]' + crop + 'format=gray[a];[c][a]alphamerge,format=rgba', '-c:v', 'libwebp_anim', '-quality', '90', '-loop', '0' ]
+		encode_args = [ '-i', alpha_path, '-filter_complex', '[0:v]' + crop + 'format=rgb24[c];[1:v]' + alpha_scale + 'format=gray[a];[c][a]alphamerge,format=rgba', '-c:v', 'libwebp_anim', '-quality', '90', '-loop', '0' ]
 	elif webp_output:
 		encode_args = [ '-vf', crop + 'null', '-c:v', 'libwebp_anim', '-quality', '90', '-loop', '0' ]
 	else:
 		encode_args = [ '-filter_complex', '[0:v]' + crop + 'split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a', '-loop', '0' ]
-	if run_ffmpeg(ffmpeg, [ '-i', video_path ] + encode_args + [ output_path ]):
+	if run_ffmpeg(ffmpeg, [ '-i', video_path ] + encode_args + [ temp_path ]):
 		print('Could not write ' + output_path, flush = True)
 		return 1
 	if webp_output and os.path.isfile(alpha_path):
-		flag_alpha(output_path)
+		flag_alpha(temp_path)
+	return put_in_place(temp_path, output_path)
+
+
+def put_in_place(temp_path : str, output_path : str) -> int:
+	"""moves the finished file to the output's name in one step, by way of a copy beside it when it is on another drive"""
+	part_path = output_path + '.part'
+	try:
+		shutil.move(temp_path, part_path)
+		os.replace(part_path, output_path)
+	except OSError as error:
+		print('Could not write %s: %s' % (output_path, error), flush = True)
+		for path in [ temp_path, part_path ]:
+			if os.path.isfile(path):
+				os.remove(path)
+		return 1
 	return 0
+
+
+def result_size(target_size : Tuple[int, int], video_size : Tuple[int, int], padded : bool) -> Optional[Tuple[int, int]]:
+	"""the size of the finished animation: the target's times how much facefusion made it bigger or smaller, which leaves off
+	the padding gif_to_video_args added. None when a size is not known"""
+	if not all(target_size) or not all(video_size):
+		return None
+	sizes = []
+	for target, video in zip(target_size, video_size):
+		source = target + target % 2 if padded else target
+		sizes.append(max(1, min(video, round(target * video / source))))
+	return sizes[0], sizes[1]
 
 
 def flag_alpha(webp_path : str) -> None:

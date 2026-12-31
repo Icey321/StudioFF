@@ -18,9 +18,10 @@ from ffstudio.face_mapping import source_face_maps
 from ffstudio.media import browse_dir, format_seconds, media_kind
 from ffstudio.pages.setup import SYSTEM_GROUPS
 from ffstudio.pages.studio import LOCK_DRIVERS, SettingsColumn, SourceCard, SourceSelection, elastic
+from ffstudio.schema import run_value
 from ffstudio.session import OptionStore, Session
 from ffstudio.stream_client import StreamClient, StreamServer, upload_ready_path
-from ffstudio.virtual_camera import INSTALL_TEXT, INSTALL_TITLE, PackageInstaller, VirtualCamera, is_installed
+from ffstudio.virtual_camera import INSTALL_TITLE, PackageInstaller, VirtualCamera, install_text, is_installed
 from ffstudio.webcam_options import NO_REFERENCE_REASON, WEBCAM_DEFAULTS, WEBCAM_SELECTOR_MODES, webcam_locks
 
 # the largest side of the frames sent to facefusion, a bigger frame takes longer to send and to check
@@ -339,7 +340,9 @@ class WebcamPage(SourceSelection, QWidget):
 	def send_changed_values(self) -> None:
 		if not self.client.access_token:
 			return
-		values = { dest: value for dest, value in self.changed_values.items() if value is not None and value != '' }
+		options = self.session.schema.options if self.session.schema else {}
+		values = { dest: run_value(options.get(dest) or {}, value) for dest, value in self.changed_values.items() }
+		values = { dest: value for dest, value in values.items() if value is not None and value != '' }
 		self.changed_values = {}
 		if self.preloading and any(dest == 'processors' or dest.endswith('_model') for dest in values):
 			# the new model loads with the next frame, one goes out for it
@@ -719,7 +722,7 @@ class WebcamPage(SourceSelection, QWidget):
 			self.sync_camera()
 			return
 		if not is_installed():
-			box = MessageBox(INSTALL_TITLE, INSTALL_TEXT, self.window())
+			box = MessageBox(INSTALL_TITLE, install_text(), self.window())
 			box.yesButton.setText('Install')
 			box.cancelButton.setText('Cancel')
 			if not box.exec():

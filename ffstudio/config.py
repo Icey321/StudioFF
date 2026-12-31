@@ -3,7 +3,7 @@ import json
 import os
 import shutil
 import time
-from typing import Any, Dict
+from typing import Any, Callable, Dict, Optional
 
 from ffstudio.platforms import data_root
 
@@ -40,7 +40,10 @@ RENAMED_OPTIONS =\
 	'reference_face_distance': 'reference_match_distance',
 	# facefusion v4 cae3427, 2026-12-24
 	'trim_frame_start': 'media_start',
-	'trim_frame_end': 'media_end'
+	'trim_frame_end': 'media_end',
+	# facefusion v4 3f1d1af, 2026-12-30
+	'face_selector_gender': 'face_selector_genders',
+	'face_selector_race': 'face_selector_races'
 }
 
 
@@ -143,6 +146,9 @@ class AppConfig:
 		self.data : Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
 		# false when a settings file was there but could not be read, save then moves it aside instead of writing over it
 		self.loaded = True
+		# whether the last save did not get through, and who is told when saving starts to fail
+		self.save_failed = False
+		self.on_save_failed : Optional[Callable[[], None]] = None
 		self.load()
 
 	def load(self) -> None:
@@ -156,19 +162,51 @@ class AppConfig:
 				# a damaged file can hold valid json that is not a set of settings
 				if not isinstance(stored, dict):
 					raise ValueError('not a settings object')
-				self.data.update(rename_options(stored))
+				self.data.update(rename_options(self.unsaved() or stored))
 				return
 			except (OSError, ValueError):
 				time.sleep(0.2)
 		self.loaded = False
 
-	def save(self) -> None:
+	@staticmethod
+	def unsaved() -> Optional[Dict[str, Any]]:
+		"""the settings of a last save that was written but could not take the place of the file, None when there are none"""
+		temp_file = CONFIG_FILE + '.tmp'
+		try:
+			if os.path.getmtime(temp_file) < os.path.getmtime(CONFIG_FILE):
+				return None
+			with open(temp_file, encoding = 'utf-8') as config_file:
+				stored = json.load(config_file)
+			return stored if isinstance(stored, dict) else None
+		except (OSError, ValueError):
+			return None
+
+	def save(self, attempts : int = 5) -> bool:
+		"""writes the settings file, False when that failed. they stay in memory then and the next save writes them"""
+		# while the file stays held, not every save waits for it again
+		saved = self.write(1 if self.save_failed and attempts <= 5 else attempts)
+		started_failing = not saved and not self.save_failed
+		self.save_failed = not saved
+		if started_failing and self.on_save_failed:
+			self.on_save_failed()
+		return saved
+
+	def write(self, attempts : int) -> bool:
+		# another program, a virus scanner say, can hold the file for a moment, as in load
+		for attempt in range(attempts):
+			if attempt:
+				time.sleep(0.1)
+			try:
+				self.write_file()
+				return True
+			except OSError:
+				pass
+		return False
+
+	def write_file(self) -> None:
 		os.makedirs(DATA_DIR, exist_ok = True)
 		if not self.loaded and os.path.exists(CONFIG_FILE):
-			try:
-				os.replace(CONFIG_FILE, os.path.join(DATA_DIR, time.strftime('config.unread-%Y%m%d-%H%M%S.json')))
-			except OSError:
-				return
+			os.replace(CONFIG_FILE, os.path.join(DATA_DIR, time.strftime('config.unread-%Y%m%d-%H%M%S.json')))
 			self.loaded = True
 		temp_file = CONFIG_FILE + '.tmp'
 		with open(temp_file, 'w', encoding = 'utf-8') as config_file:

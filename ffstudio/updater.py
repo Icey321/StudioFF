@@ -36,6 +36,8 @@ try {
 		if (Get-Command uv -ErrorAction SilentlyContinue) {
 			uv pip install --python $python -r (Join-Path $Source 'requirements.txt') | Out-Null
 		} else {
+			# an environment uv made has no pip, python brings its own copy
+			& $python -m ensurepip | Out-Null
 			& $python -m pip install -r (Join-Path $Source 'requirements.txt') | Out-Null
 		}
 		if ($LASTEXITCODE -ne 0) { throw 'installing the new packages failed' }
@@ -80,6 +82,8 @@ update() {
 		if command -v uv > /dev/null; then
 			uv pip install --python "$python" -r "$source/requirements.txt"
 		else
+			# an environment uv made has no pip, python brings its own copy
+			"$python" -m ensurepip
 			"$python" -m pip install -r "$source/requirements.txt"
 		fi || { reason='installing the new packages failed'; return 1; }
 	fi

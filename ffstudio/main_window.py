@@ -388,5 +388,6 @@ class MainWindow(FluentWindow):
 		self.system_monitor.stop()
 		self.session.preview_worker.stop()
 		self.session.clear_preview_files()
-		self.session.save()
+		# no later save makes up for this one, so it waits longer for a settings file another program holds
+		self.session.save(attempts = 30)
 		super().closeEvent(event)

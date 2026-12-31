@@ -38,6 +38,8 @@ MAP_OPTIONS =\
 	'reference_face_position': { 'help': 'specify the position used to create the reference face, counting the faces largest first', 'after': 'face_selector_maps' },
 	'reference_frame_index': { 'help': 'specify the frame used to create the reference face', 'after': 'reference_match_distance' }
 }
+# facefusion takes a list for these and defaults to every choice, the rows pick one: nothing is any face
+SINGLE_CHOICES = [ 'face_selector_genders', 'face_selector_races' ]
 # split_label cuts these after the first word, the first two words would leave a name that says little
 SPLIT_AFTER_ONE = [ 'temp_frame_format', 'temp_pixel_format', 'reference_frame_index', 'target_frame_amount' ]
 # short labels split_label cannot make, two rows of the face masker would both be called Model
@@ -51,6 +53,8 @@ RENAMED_LABELS =\
 {
 	'media_start': 'trim_frame_start',
 	'media_end': 'trim_frame_end',
+	'face_selector_genders': 'face_selector_gender',
+	'face_selector_races': 'face_selector_race',
 	'face_editor_mouth_grim': 'face_editor_mouth_grin',
 	'face_editor_head_pitch': 'face_editor_head_tilt_vertical',
 	'face_editor_head_yaw': 'face_editor_head_turn',
@@ -75,7 +79,7 @@ class Schema:
 		self.options : Dict[str, Dict[str, Any]] = data.get('options', {})
 		self.dependencies : Dict[str, Dict[str, Any]] = data.get('dependencies', {})
 		self.processors : List[str] = data.get('processors', [])
-		self.options = move_options(add_map_options(regroup_options(self.options)))
+		self.options = move_options(add_map_options(single_choice_options(regroup_options(self.options))))
 
 	@staticmethod
 	def load(path : str = SCHEMA_FILE) -> Optional['Schema']:
@@ -113,7 +117,7 @@ class Schema:
 		return humanize(dest)
 
 	def split_label(self, option : Dict[str, Any]) -> Tuple[str, str]:
-		"""the label without its leading group words, plus those words: face_selector_gender gives ('Gender', 'Face selector')"""
+		"""the label without its leading group words, plus those words: face_selector_genders gives ('Gender', 'Face selector')"""
 		dest = RENAMED_LABELS.get(option.get('dest'), option.get('dest'))
 		group = option.get('group')
 		if dest in SHORT_LABELS:
@@ -144,6 +148,25 @@ class Schema:
 def regroup_options(options : Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
 	"""the options with the SHOWN_GROUPS rows in the group they are shown in"""
 	return { dest: dict(option, group = SHOWN_GROUPS.get(dest)) if dest in SHOWN_GROUPS else option for dest, option in options.items() }
+
+
+def single_choice_options(options : Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+	"""the options with the SINGLE_CHOICES rows as one choice, 'every' keeps the list facefusion takes for any face"""
+	singles : Dict[str, Dict[str, Any]] = {}
+	for dest, option in options.items():
+		if dest in SINGLE_CHOICES and option.get('multiple'):
+			default = option.get('default') or []
+			every = [ choice for choice in option.get('choices') or [] if choice != 'auto' ]
+			option = dict(option, multiple = False, default = default[0] if len(default) == 1 else None, every = every)
+		singles[dest] = option
+	return singles
+
+
+def run_value(option : Dict[str, Any], value : Any) -> Any:
+	"""the value as facefusion takes it: a list for the SINGLE_CHOICES rows, with every choice when nothing is picked"""
+	if option.get('every') and not isinstance(value, list):
+		return list(option.get('every')) if value is None else [ value ]
+	return value
 
 
 def add_map_options(options : Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -225,7 +248,7 @@ def effective_option_values(schema : Schema, values : Dict[str, Any], groups : O
 			continue
 		if not keep_defaults and same_value(value, resolved.get('default')):
 			continue
-		effective[dest] = value
+		effective[dest] = run_value(option, value)
 	return effective
 
 

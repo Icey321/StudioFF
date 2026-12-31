@@ -11,14 +11,14 @@ from ffstudio.widgets import ChoiceButton, DecimalBox, DisabledToolTipFilter, Dr
 
 AUTO_TEXT = 'Auto'
 # options where nothing means any face and facefusion's 'auto' means the one of the largest source face
-SOURCE_MATCH_OPTIONS = [ 'face_selector_gender', 'face_selector_race' ]
+SOURCE_MATCH_OPTIONS = [ 'face_selector_genders', 'face_selector_races' ]
 # choices that are angles, shown with a degree sign
 DEGREE_OPTIONS = [ 'face_detector_angles' ]
 ANY_TEXT = 'Any'
 SOURCE_MATCH_TEXT = 'Same as Source'
 LABEL_WIDTH = 210
 # options with a few short choices, shown as a row of buttons instead of a drop down
-BUTTON_CHOICES = [ 'face_selector_gender', 'face_selector_mode', 'workflow_strategy' ]
+BUTTON_CHOICES = [ 'face_selector_genders', 'face_selector_mode', 'workflow_strategy' ]
 # options facefusion only reads while a choice is ticked in another option, grayed out otherwise
 REQUIRED_CHOICES =\
 {
@@ -66,11 +66,11 @@ GENDER_TIPS =\
 	'female': 'Female: only faces read as female.'
 }
 # the button rows with a tooltip on each choice
-BUTTON_TIPS = { 'face_selector_gender': GENDER_TIPS, 'face_selector_mode': MODE_TIPS }
+BUTTON_TIPS = { 'face_selector_genders': GENDER_TIPS, 'face_selector_mode': MODE_TIPS }
 # the face selector options each mode leaves unused: reference never sorts or filters, many and one never look at a
 # reference face, and many takes every face, so their order does not matter either. a pair is locked by its first option
 REFERENCE_OPTIONS = [ 'reference_face_position', 'reference_match_distance', 'reference_frame_index' ]
-FILTER_OPTIONS = [ 'face_selector_gender', 'face_selector_race', 'face_selector_age_start' ]
+FILTER_OPTIONS = [ 'face_selector_genders', 'face_selector_races', 'face_selector_age_start' ]
 UNUSED_BY_MODE =\
 {
 	'reference': [ 'face_selector_order' ] + FILTER_OPTIONS,

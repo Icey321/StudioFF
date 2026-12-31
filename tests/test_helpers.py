@@ -4,24 +4,30 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
+from types import SimpleNamespace
 
 import cv2
 import numpy
+from PIL import Image
 from PySide6.QtCore import QObject, Signal
 
 from unittest import mock
 
-from ffstudio import config
+from ffstudio import config, gif_run, virtual_camera
 from ffstudio.config import AppConfig, migrate_data_dir
 from ffstudio.environment import is_newer_version
 from ffstudio.face_mapping import SELECTED, pass_distance, person_face_maps, plan_passes, source_face_maps
 from ffstudio.media import VideoReader, format_seconds
-from ffstudio.output_name import build_output, build_output_path, clean_name, expand, unknown_tags
+from ffstudio.output_name import build_output, build_output_path, clean_name, expand, replaced_original, unknown_tags
+from ffstudio.pages.batch import BatchPage
+from ffstudio.pages.studio import SourceSelection, StudioPage
+from ffstudio.platforms import drive_is_off
 from ffstudio.runner import PreviewWorker, ProcessRunner
-from ffstudio.schema import Schema, build_option_args, effective_option_values
+from ffstudio.schema import Schema, build_option_args, effective_option_values, run_value
 from ffstudio.session import OptionStore, load_values
 from ffstudio.stream_client import FrameGate, allowed_api_keys, api_state_values, upload_ready_path
 from ffstudio.webcam_options import webcam_locks
@@ -261,6 +267,36 @@ class FaceSelectorMapTest(unittest.TestCase):
 		self.assertEqual(option.get('group'), 'frame_extraction')
 		self.assertEqual(MAP_SELECTOR_SCHEMA.split_label(option), ('Start', 'Trim frame'))
 		self.assertEqual(config.rename_options({ 'trim_frame_start': 5, 'trim_frame_end': 9 }), { 'media_start': 5, 'media_end': 9 })
+
+
+FILTER_SCHEMA = Schema(
+{
+	'options':
+	{
+		'face_selector_genders': { 'dest': 'face_selector_genders', 'flag': '--face-selector-genders', 'group': 'face_selector', 'default': [ 'female', 'male' ], 'choices': [ 'auto', 'female', 'male' ], 'multiple': True },
+		'face_selector_age_start': { 'dest': 'face_selector_age_start', 'flag': '--face-selector-age-start', 'group': 'face_selector', 'type': 'int', 'default': 0 }
+	}
+})
+
+
+class FaceFilterTest(unittest.TestCase):
+	def test_one_choice_is_passed_as_a_list(self) -> None:
+		option = FILTER_SCHEMA.options.get('face_selector_genders')
+		self.assertIsNone(option.get('default'))
+		self.assertEqual(FILTER_SCHEMA.split_label(option), ('Gender', 'Face selector'))
+		self.assertEqual(build_option_args(FILTER_SCHEMA, { 'face_selector_genders': 'male' }), [ '--face-selector-genders', 'male' ])
+		self.assertEqual(build_option_args(FILTER_SCHEMA, { 'face_selector_genders': None }), [])
+		self.assertEqual(effective_option_values(FILTER_SCHEMA, { 'face_selector_genders': 'auto' }), { 'face_selector_genders': [ 'auto' ] })
+
+	def test_any_face_is_every_choice(self) -> None:
+		option = FILTER_SCHEMA.options.get('face_selector_genders')
+		self.assertEqual(run_value(option, None), [ 'female', 'male' ])
+		self.assertEqual(run_value(option, [ 'male' ]), [ 'male' ])
+		self.assertIsNone(run_value({}, None))
+
+	def test_saved_filters_carry_over(self) -> None:
+		stored = config.rename_options({ 'face_selector_gender': 'male', 'face_selector_age_start': None })
+		self.assertEqual(load_values(FILTER_SCHEMA, stored), { 'face_selector_genders': 'male', 'face_selector_age_start': 0 })
 
 
 class FakeSession(QObject):
@@ -986,3 +1022,256 @@ class RetiredFilesTest(unittest.TestCase):
 		removed = { line.split('	')[1] for line in log.splitlines() if line[:1] in 'DR' and '	' in line }
 		missing = sorted(path for path in removed - current if not path.startswith('ffstudio/') and path not in RETIRED_FILES)
 		self.assertEqual(missing, [])
+
+
+class SettingsSaveTest(unittest.TestCase):
+	def setUp(self) -> None:
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		self.config_file = os.path.join(folder.name, 'config.json')
+		for patch in [ mock.patch.object(config, 'CONFIG_FILE', self.config_file), mock.patch.object(config, 'DATA_DIR', folder.name), mock.patch('time.sleep') ]:
+			patch.start()
+			self.addCleanup(patch.stop)
+
+	def stored_theme(self) -> str:
+		with open(self.config_file, encoding = 'utf-8') as file:
+			return json.load(file)['theme']
+
+	def test_a_file_held_for_a_moment_is_saved_after_all(self) -> None:
+		app_config = AppConfig()
+		app_config.set('theme', 'dark')
+		with mock.patch('os.replace', side_effect = [ PermissionError('held'), PermissionError('held'), mock.DEFAULT ], wraps = os.replace):
+			self.assertTrue(app_config.save())
+		self.assertEqual(self.stored_theme(), 'dark')
+
+	def test_a_file_held_for_good_is_told_once_and_kept(self) -> None:
+		app_config = AppConfig()
+		app_config.set('theme', 'light')
+		app_config.save()
+		told = []
+		app_config.on_save_failed = lambda: told.append(1)
+		app_config.set('theme', 'dark')
+		with mock.patch('os.replace', side_effect = PermissionError('held')):
+			self.assertFalse(app_config.save())
+			self.assertFalse(app_config.save())
+		self.assertEqual(told, [ 1 ])
+		self.assertEqual(self.stored_theme(), 'light')
+		# the save that never took the file's place is found at the next start
+		os.utime(self.config_file, (1, 1))
+		self.assertEqual(AppConfig().get('theme'), 'dark')
+		self.assertTrue(app_config.save())
+		self.assertEqual(self.stored_theme(), 'dark')
+
+
+class ReplaceTest(unittest.TestCase):
+	"""an output that would land on a file that is there"""
+	def setUp(self) -> None:
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		self.target = os.path.join(folder.name, 'family.jpg')
+		self.output = os.path.join(folder.name, 'result.jpg')
+		for path in [ self.target, self.output ]:
+			pathlib.Path(path).write_text('first')
+
+	def start(self, output : str, answer : bool) -> tuple:
+		page = mock.MagicMock(target_path = self.target)
+		page.session.batch_running = False
+		page.leaves_everyone.return_value = False
+		page.mapping_passes.return_value = []
+		page.suggest_output_path.return_value = output
+		page.known_output.return_value = None
+		page.active_sources.return_value = []
+		page.session.option_args.return_value = []
+		page.confirm_replace.return_value = answer
+		StudioPage.start(page)
+		return page.launch_whole_run.called, page.confirm_replace.called
+
+	def test_the_original_is_never_replaced(self) -> None:
+		self.assertEqual(self.start(self.target, True), (False, False))
+		self.assertEqual(replaced_original(self.target.upper() if os.name == 'nt' else self.target, [ self.target ]), self.target)
+		self.assertEqual(replaced_original(self.output, [ self.target ]), '')
+
+	def test_another_file_is_asked_about(self) -> None:
+		self.assertEqual(self.start(self.output, False), (False, True))
+		self.assertEqual(self.start(self.output, True), (True, True))
+		self.assertEqual(self.start(self.output + '.new.jpg', False), (True, False))
+
+	def test_a_batch_refuses_its_own_target(self) -> None:
+		page = mock.MagicMock()
+		item = { 'target': self.target, 'sources': [], 'output': self.target }
+		self.assertTrue(BatchPage.replaces_original(page, [ item ]))
+		self.assertFalse(BatchPage.replaces_original(page, [ dict(item, output = self.output) ]))
+
+
+class MadeBeforeTest(unittest.TestCase):
+	"""results remembered by the settings they were made with, all saved under one fixed name"""
+	def setUp(self) -> None:
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		self.folder = folder.name
+		self.output = os.path.join(folder.name, 'result.mp4')
+		self.store = {}
+		self.session = SimpleNamespace(config = SimpleNamespace(get = self.store.get, set = self.store.__setitem__))
+
+	def test_studio_forgets_what_was_replaced(self) -> None:
+		page = SimpleNamespace(session = self.session)
+		pathlib.Path(self.output).write_text('settings A')
+		StudioPage.remember_output(page, 'A', self.output, {})
+		self.assertIsNotNone(StudioPage.known_output(page, 'A'))
+		pathlib.Path(self.output).write_text('settings B, longer')
+		# written over by something StudioFF did not see
+		self.assertIsNone(StudioPage.known_output(page, 'A'))
+		StudioPage.remember_output(page, 'B', self.output, {})
+		self.assertIsNone(StudioPage.known_output(page, 'A'))
+		self.assertIsNotNone(StudioPage.known_output(page, 'B'))
+
+	def test_studio_entries_from_before_stamps(self) -> None:
+		page = SimpleNamespace(session = self.session)
+		pathlib.Path(self.output).write_text('settings B')
+		self.store['studio_finished'] = { 'A': { 'output': self.output }, 'B': { 'output': self.output } }
+		self.assertIsNone(StudioPage.known_output(page, 'A'))
+		self.assertIsNotNone(StudioPage.known_output(page, 'B'))
+
+	def test_batch(self) -> None:
+		page = SimpleNamespace(session = self.session, finished_key = BatchPage.finished_key, made_with = lambda item: 'same', same_settings = lambda item, made_with: True, output_dir = lambda: self.folder)
+		page.remember_finished = lambda item: BatchPage.remember_finished(page, item)
+		items = []
+		for name in [ 'one', 'two' ]:
+			target = os.path.join(self.folder, name + '.mp4')
+			pathlib.Path(target).write_text(name)
+			os.utime(target, (1, 1))
+			items.append({ 'target': target, 'sources': [], 'output': self.output, 'replaces': True })
+		status = lambda item: BatchPage.made_before(page, dict(item)).get('status')
+		pathlib.Path(self.output).write_text('made of one')
+		page.remember_finished(items[0])
+		self.assertEqual(status(items[0]), 'done')
+		# the file at the planned name is the other target's result
+		self.assertIsNone(status(items[1]))
+		pathlib.Path(self.output).write_text('made of two, longer')
+		page.remember_finished(items[1])
+		self.assertIsNone(status(items[0]))
+		self.assertEqual(status(items[1]), 'done')
+
+
+class DriveOffTest(unittest.TestCase):
+	"""files on a drive that is not connected are kept for when it is"""
+	def setUp(self) -> None:
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		self.here = [ os.path.join(folder.name, name) for name in [ 'a.jpg', 'c.jpg' ] ]
+		for path in self.here:
+			pathlib.Path(path).touch()
+		self.away = '//no-such-drive/faces/b.jpg'
+		self.deleted = os.path.join(folder.name, 'deleted.jpg')
+		patch = mock.patch('ffstudio.pages.studio.drive_is_off', lambda path, known = None: path.startswith('//no-such-drive'))
+		patch.start()
+		self.addCleanup(patch.stop)
+
+	def test_drive_is_off(self) -> None:
+		self.assertFalse(drive_is_off(self.deleted))
+		self.assertFalse(drive_is_off(''))
+		with mock.patch('ffstudio.platforms.drive_root', return_value = os.path.join(self.deleted, 'root')):
+			self.assertTrue(drive_is_off(self.away))
+
+	def test_sources(self) -> None:
+		first, last = self.here
+		store = { 'source_paths': [ first, self.away, self.deleted, last ], 'unused_source_paths': [ self.away ], 'source_names': { self.away: 'Ann', first: 'Bo' }, 'source_groups': [ { 'id': 1, 'name': 'Both', 'paths': [ first, self.away ] }, { 'id': 2, 'name': 'Away', 'paths': [ self.away ] } ] }
+		page = SourceSelection()
+		page.session = SimpleNamespace(start_number = 1, config = SimpleNamespace(get = store.get, set = store.__setitem__))
+		page.source_card = mock.MagicMock()
+		page.load_sources()
+		self.assertEqual(page.source_paths, self.here)
+		self.assertEqual([ group['name'] for group in page.source_groups ], [ 'Both' ])
+		page.store_sources()
+		self.assertEqual(store['source_paths'], [ first, self.away, last ])
+		self.assertEqual(store['unused_source_paths'], [ self.away ])
+		self.assertEqual(store['source_names'], { self.away: 'Ann', first: 'Bo' })
+		self.assertEqual({ group['name']: group['paths'] for group in store['source_groups'] }, { 'Both': [ first, self.away ], 'Away': [ self.away ] })
+		# taken apart by the user, it stays apart
+		page.remove_group(1)
+		self.assertEqual([ group['name'] for group in store['source_groups'] ], [ 'Away' ])
+
+	def test_face_maps(self) -> None:
+		store = { 'face_maps': { self.away: { 'people': [ 1 ] }, self.deleted: { 'people': [ 2 ] } } }
+		page = mock.MagicMock(target_path = self.here[0])
+		page.session.config = SimpleNamespace(get = store.get, set = store.__setitem__)
+		page.mapping_card.people = [ 3 ]
+		StudioPage.save_mapping(page)
+		self.assertEqual(sorted(store['face_maps']), sorted([ self.away, self.here[0] ]))
+
+
+class AnimationResultTest(unittest.TestCase):
+	def setUp(self) -> None:
+		self.ffmpeg = shutil.which('ffmpeg')
+		if not self.ffmpeg:
+			self.skipTest('needs ffmpeg')
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		self.folder = folder.name
+		os.makedirs(os.path.join(self.folder, 'work'))
+
+	def picture(self, name : str, size : str, *args : str, source : str = 'testsrc=r=10') -> str:
+		path = os.path.join(self.folder, name)
+		subprocess.run([ self.ffmpeg, '-v', 'error', '-y', '-f', 'lavfi', '-i', '%s:s=%s:d=0.5' % (source, size), *args, path ], check = True)
+		return path
+
+	def result_size(self, video : str, name : str, target : str) -> tuple:
+		output = os.path.join(self.folder, name)
+		self.assertEqual(gif_run.video_to_animation(self.ffmpeg, video, output, target), 0)
+		with Image.open(output) as image:
+			self.assertGreater(image.n_frames, 1)
+			return image.size
+
+	def test_gif_keeps_its_new_size(self) -> None:
+		target = self.picture('target.gif', '101x81')
+		for size, expected in [ ('102x82', (101, 81)), ('204x164', (202, 162)), ('52x42', (51, 41)) ]:
+			video = self.picture('work/output.mp4', size, '-pix_fmt', 'yuv420p')
+			self.assertEqual(self.result_size(video, 'result.gif', target), expected)
+
+	def test_see_through_webp_at_any_scale(self) -> None:
+		target = self.picture('target.mp4', '100x80', '-pix_fmt', 'yuv444p')
+		self.picture('target.mp4.alpha.mp4', '100x80', '-pix_fmt', 'gray', source = 'color=c=gray:r=10')
+		for size in [ (50, 40), (100, 80), (200, 160) ]:
+			video = self.picture('work/output.mp4', '%dx%d' % size, '-pix_fmt', 'yuv420p')
+			self.assertEqual(self.result_size(video, 'result.webp', target), size)
+			with Image.open(os.path.join(self.folder, 'result.webp')) as image:
+				self.assertLess(image.convert('RGBA').getchannel('A').getextrema()[1], 200)
+
+	def test_a_run_stopped_or_failed_leaves_the_old_file(self) -> None:
+		target = self.picture('target.gif', '100x80')
+		output = os.path.join(self.folder, 'result.gif')
+		pathlib.Path(output).write_text('old')
+		broken = os.path.join(self.folder, 'work', 'broken.mp4')
+		pathlib.Path(broken).write_text('no video')
+		written = []
+		real = gif_run.run_ffmpeg
+		with mock.patch.object(gif_run, 'run_ffmpeg', lambda ffmpeg, args: written.append(args[-1]) or real(ffmpeg, args)):
+			self.assertEqual(gif_run.video_to_animation(self.ffmpeg, broken, output, target), 1)
+		self.assertEqual(os.path.dirname(written[0]), os.path.join(self.folder, 'work'))
+		self.assertEqual(pathlib.Path(output).read_text(), 'old')
+		self.assertFalse(os.path.exists(output + '.part'))
+
+
+class InstallCommandsTest(unittest.TestCase):
+	def commands(self, pip : bool, uv : str) -> list:
+		with mock.patch('importlib.util.find_spec', return_value = pip or None), mock.patch('shutil.which', return_value = uv):
+			return [ command[1:4] for command in virtual_camera.install_commands() ]
+
+	def test_an_environment_without_pip(self) -> None:
+		self.assertEqual(self.commands(True, 'uv'), [ [ '-m', 'pip', 'install' ] ])
+		self.assertEqual(self.commands(False, 'uv'), [ [ 'pip', 'install', '--python' ] ])
+		self.assertEqual(self.commands(False, ''), [ [ '-m', 'ensurepip' ], [ '-m', 'pip', 'install' ] ])
+
+
+class CrashLogTest(unittest.TestCase):
+	def test_errors_are_written(self) -> None:
+		script = 'import threading\nfrom ffstudio import crash_log\ncrash_log.start()\nthread = threading.Thread(target = lambda: 1 / 0, name = "worker")\nthread.start()\nthread.join()\n%s\n'
+		with tempfile.TemporaryDirectory() as data_dir:
+			for last in [ 'raise ValueError("on the main thread")', 'import faulthandler; faulthandler._sigsegv()' ]:
+				subprocess.run([ sys.executable, '-c', script % last ], cwd = APP_ROOT, env = dict(os.environ, FFSTUDIO_DATA_DIR = data_dir), capture_output = True)
+			log = pathlib.Path(data_dir, 'crash.log').read_text(encoding = 'utf-8')
+		self.assertEqual(log.count(' started, Python '), 2)
+		self.assertIn('in thread worker', log)
+		self.assertIn('ZeroDivisionError', log)
+		self.assertIn('ValueError: on the main thread', log)
+		self.assertIn('most recent call first', log)

@@ -2,7 +2,7 @@
 import math
 import os
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy
@@ -12,8 +12,8 @@ from PySide6.QtWidgets import QBoxLayout, QFileDialog, QGridLayout, QHBoxLayout,
 from qfluentwidgets import Action, BodyLabel, CaptionLabel, ComboBox, FluentIcon, IconWidget, IndeterminateProgressBar, LineEdit, PrimaryPushButton, ProgressBar, PushButton, RoundMenu, SegmentedWidget, SimpleCardWidget, SingleDirectionScrollArea, Slider, SwitchButton, ToolTipFilter, isDarkTheme, themeColor
 
 from ffstudio.media import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, VideoReader, format_length, format_seconds, is_animated_webp, media_kind, needs_conversion, to_pixmap, usable_path
-from ffstudio.pages.studio import EdgeGrip, StudioPage, card_header, elastic, tool_button
-from ffstudio.platforms import show_in_folder
+from ffstudio.pages.studio import EdgeGrip, StudioPage, card_header, elastic, put_back_in_place, tool_button
+from ffstudio.platforms import drive_is_off, show_in_folder
 from ffstudio.session import Session
 from ffstudio.video_clips import SHAPES, CutList, PictureEdit
 from ffstudio.video_export import COLOR_MATRICES, EFFECTS, LOSSLESS_AUDIO, PICTURE, SIDE, SOUND, SUBTITLES, Exporter, automatic_name, can_copy, canvas_size, clip_seconds, color_values, framed_size, has_sound, image_count, is_drawn_on, is_edited, item_opacity, output_extension, output_path, output_time, probe_streams, scaled_size, total_seconds, zoom_at
@@ -89,6 +89,8 @@ class Clip:
 		self.picture_count = 1
 		# what probe_streams found, empty until it has looked
 		self.streams : Dict[str, Any] = {}
+		# its sound, subtitles and original from last time that are on a drive that is not connected, work() keeps them
+		self.away : Dict[str, Any] = {}
 
 	def is_still(self) -> bool:
 		return bool(self.file)
@@ -126,7 +128,7 @@ class Clip:
 
 	def work(self) -> Dict[str, Any]:
 		"""all that is needed to open it again the way it is, see restore()"""
-		return\
+		work =\
 		{
 			'kind': 'still' if self.is_still() else 'run' if self.is_run() else 'video',
 			'path': self.source,
@@ -145,10 +147,16 @@ class Clip:
 			'subtitles': self.subtitles,
 			'position': self.position
 		}
+		# another one chosen since comes first
+		work.update({ name: value for name, value in self.away.items() if not work.get(name) })
+		return work
 
-	def restore(self, work : Dict[str, Any]) -> List[str]:
-		"""puts back what work() kept, and returns the files that are gone"""
+	def restore(self, work : Dict[str, Any], away : Set[str]) -> List[str]:
+		"""puts back what work() kept, and returns the files that are gone. away are the files whose drive is not connected"""
 		gone = []
+		self.away = { name: work.get(name) for name in [ 'sound_path', 'subtitles' ] if work.get(name) in away }
+		if work.get('side') and work.get('side').get('path') in away:
+			self.away['side'] = work.get('side')
 		self.seconds, self.zoom = work.get('seconds'), work.get('zoom')
 		if self.is_run():
 			self.fps = work.get('fps')
@@ -2749,6 +2757,7 @@ class EditorPage(QWidget):
 		# what is worked on is kept a moment after each change, and opened again when the page is first shown
 		self.work_state = 'waiting'
 		self.kept_work : Dict[str, Any] = {}
+		self.forget_away()
 		self.work_timer = QTimer(self)
 		self.work_timer.setSingleShot(True)
 		self.work_timer.setInterval(1000)
@@ -3033,21 +3042,36 @@ class EditorPage(QWidget):
 
 	# what was worked on when StudioFF closed
 
+	def forget_away(self) -> None:
+		# what was on the page last time and is on a drive that is not connected: its clips as (index, kept clip), its logos
+		# and what was on those clips as (index, kept item, the clip or kept clip it is on), and its music
+		self.away_clips : List[Tuple[int, Dict[str, Any]]] = []
+		self.away_items : List[Tuple[int, Dict[str, Any], Any]] = []
+		self.away_music = ''
+
 	def current_work(self) -> Dict[str, Any]:
-		clips, items, panel = self.clips, self.items, self.edit_panel
+		panel = self.edit_panel
+		# clips on a drive that is not connected are kept with the others, so they open again once it is
+		clips = put_back_in_place(self.clips, self.away_clips)
 		if not clips:
 			return {}
+		places = { id(clip): index for index, clip in enumerate(clips) }
+		items = put_back_in_place(self.items, [ (index, (kept, clip)) for index, kept, clip in self.away_items if clip is None or id(clip) in places ])
 		kept_items = []
 		for item in items:
-			kept = { name: getattr(item, name) for name in [ 'kind', 'text', 'path', 'x', 'y', 'size', 'color', 'back', 'shows' ] }
-			kept_items.append(dict(kept, clip = clips.index(item.clip) if item.clip in clips else -1))
+			if isinstance(item, tuple):
+				kept, clip = item
+			else:
+				kept, clip = { name: getattr(item, name) for name in [ 'kind', 'text', 'path', 'x', 'y', 'size', 'color', 'back', 'shows' ] }, item.clip
+			kept_items.append(dict(kept, clip = places.get(id(clip), -1)))
+		mix = panel.mix()
 		return\
 		{
-			'clips': [ clip.work() for clip in clips ],
-			'shown': clips.index(self.video_card.clip) if self.video_card.clip in clips else 0,
+			'clips': [ clip if isinstance(clip, dict) else clip.work() for clip in clips ],
+			'shown': places.get(id(self.video_card.clip), 0),
 			'items': kept_items,
-			'item': items.index(self.item) if self.item in items else -1,
-			'mix': panel.mix(),
+			'item': next((index for index, item in enumerate(items) if item is self.item), -1),
+			'mix': dict(mix, music = mix.get('music') or self.away_music),
 			'all_clips': panel.all_line.value(),
 			'all_images': panel.image_lines['all'].value(),
 			'name': self.name_edit.text()
@@ -3080,27 +3104,31 @@ class EditorPage(QWidget):
 			return
 		self.work_state = 'opening'
 
-		def look() -> List[Optional[List[str]]]:
+		def look() -> tuple:
 			# the numbered images of each clip, None for one whose file is gone. a drive that is off takes a while to say so
 			found : List[Optional[List[str]]] = []
 			for one in stored:
 				run = list_run(one.get('run')) if one.get('run') else []
 				found.append(None if not os.path.isfile(one.get('path')) or one.get('kind') == 'run' and not run else run)
-			return found
+			paths = [ path for one in stored for path in [ one.get('path'), one.get('sound_path'), one.get('subtitles'), (one.get('side') or {}).get('path') ] ]
+			paths += [ kept.get('path') for kept in work.get('items') or [] ] + [ (work.get('mix') or {}).get('music') ]
+			known : Dict[str, bool] = {}
+			return found, { path for path in paths if drive_is_off(path, known) }
 
-		def open_found(found : List[Optional[List[str]]]) -> None:
+		def open_found(looked : tuple) -> None:
+			found, away = looked
 			there = [ (index, one, run) for index, (one, run) in enumerate(zip(stored, found)) if run is not None ]
 			# the images of one row share their list, by that Use As knows them
 			runs : Dict[Any, List[str]] = {}
 			wanted = [ (one.get('kind'), one.get('path'), runs.setdefault(tuple(one.get('run')), run) if run else []) for _, one, run in there ]
 			if wanted:
-				self.open_wanted(wanted, lambda added: self.put_back(work, there, added))
+				self.open_wanted(wanted, lambda added: self.put_back(work, there, added, away))
 			else:
-				self.put_back(work, there, [])
+				self.put_back(work, there, [], away)
 
-		self.session.background.run(look, open_found, [ None ] * len(stored))
+		self.session.background.run(look, open_found, ([ None ] * len(stored), set()))
 
-	def put_back(self, work : Dict[str, Any], there : List[tuple], added : List[Clip]) -> None:
+	def put_back(self, work : Dict[str, Any], there : List[tuple], added : List[Clip], away : Set[str]) -> None:
 		stored, panel = work.get('clips'), self.edit_panel
 		# which clip each stored one became, those that could not be opened are left out
 		clips : Dict[int, Clip] = {}
@@ -3114,7 +3142,10 @@ class EditorPage(QWidget):
 			self.session.notify.emit('warning', 'The files from last time are gone', '%s and your edits come back when the files do. Open something else to start fresh.' % os.path.basename(gone[0]))
 			return
 		for index, clip in clips.items():
-			gone += clip.restore(stored[index])
+			gone += clip.restore(stored[index], away)
+		self.away_clips = [ (index, one) for index, one in enumerate(stored) if index not in clips and one.get('path') in away ]
+		owners : Dict[int, Any] = dict(self.away_clips)
+		owners.update(clips)
 		first = not self.clips
 		self.clips = list(clips.values()) + self.clips
 		self.fit_lengths()
@@ -3128,13 +3159,21 @@ class EditorPage(QWidget):
 				panel.music_line.show_path(mix.get('music'))
 			elif mix.get('music'):
 				gone.append(mix.get('music'))
+				self.away_music = mix.get('music') if mix.get('music') in away else ''
 			panel.all_line.set_value(work.get('all_clips'))
 			panel.image_lines['all'].set_value(work.get('all_images'))
 			self.name_edit.setText(work.get('name') or '')
 		for index, kept in enumerate(work.get('items')):
+			owner = owners.get(kept.get('clip'))
+			if isinstance(owner, dict):
+				# it is on a clip that is out of reach, and comes back with it
+				self.away_items.append((index, kept, owner))
+				continue
 			item = Item(kept.get('kind'), kept.get('text'), kept.get('path'))
 			if item.kind == 'logo' and not item.image:
 				gone.append(item.path)
+				if item.path in away:
+					self.away_items.append((index, kept, owner))
 				continue
 			for name in [ 'x', 'y', 'size', 'color', 'back', 'shows' ]:
 				setattr(item, name, kept.get(name))
@@ -3153,7 +3192,8 @@ class EditorPage(QWidget):
 			self.refresh_all()
 		if gone:
 			names = os.path.basename(gone[0]) if len(gone) == 1 else '(%d) files' % len(gone)
-			self.session.notify.emit('warning', 'Not everything came back', '%s from last time cannot be found.' % names)
+			later = ' What is on a drive that is not connected comes back when StudioFF opens with that drive on.' if any(path in away for path in gone) else ''
+			self.session.notify.emit('warning', 'Not everything came back', '%s from last time cannot be found.%s' % (names, later))
 
 	# what Studio made
 
@@ -3196,6 +3236,7 @@ class EditorPage(QWidget):
 
 	def clear(self) -> None:
 		clips, self.clips = self.clips, []
+		self.forget_away()
 		self.name_edit.clear()
 		self.edit_panel.start_over()
 		self.show_clip(None)

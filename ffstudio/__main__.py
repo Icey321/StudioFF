@@ -92,6 +92,8 @@ def main() -> None:
 	if not args.screenshot:
 		if wake_running_instance(b'restart' if args.restart else b'show'):
 			return
+		from ffstudio import crash_log
+		crash_log.start()
 		opened : Dict[str, QWidget] = {}
 		listen_for_instances(app, opened)
 		splash.show()

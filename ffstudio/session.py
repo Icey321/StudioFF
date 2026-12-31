@@ -96,6 +96,9 @@ def load_values(schema : Optional[Schema], stored : Dict[str, Any]) -> Dict[str,
 			if dest in [ 'face_selector_maps', 'face_swapper_maps' ]:
 				continue
 			values[dest] = stored.get(dest, option.get('default'))
+			# nothing saved from when the option had no default, as Age once was, is the default it has now
+			if values.get(dest) is None:
+				values[dest] = option.get('default')
 		# one processor is always on, a list saved empty before that rule starts again on facefusion's own, face swapper
 		if 'processors' in values and not values.get('processors'):
 			values['processors'] = list(schema.options.get('processors', {}).get('default') or [])
@@ -156,6 +159,7 @@ class Session(QObject):
 	def __init__(self) -> None:
 		super().__init__()
 		self.config = AppConfig()
+		self.config.on_save_failed = lambda: self.notify.emit('warning', 'Settings not saved', 'Another program is using StudioFF\'s settings file, or the drive is full. Your changes are kept while StudioFF is open and saved as soon as that works again.')
 		# counts the times StudioFF was started, removed sources can be restored in the start they left and the next one
 		self.start_number = int(self.config.get('start_number') or 0) + 1
 		self.config.set('start_number', self.start_number)
@@ -289,9 +293,9 @@ class Session(QObject):
 	def python_supported(self) -> bool:
 		return version_tuple(self.python_version) >= MINIMUM_PYTHON
 
-	def save(self) -> None:
+	def save(self, attempts : int = 5) -> None:
 		self.config.set('options', self.values)
-		self.config.save()
+		self.config.save(attempts)
 
 	# option values
 

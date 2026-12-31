@@ -4,18 +4,23 @@ pyvirtualcam is not one of StudioFF's own packages, it is installed into StudioF
 (after asking). On Windows it sends to the virtual camera that OBS Studio installs"""
 import importlib
 import importlib.util
+import os
+import shutil
 import sys
 import threading
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from PySide6.QtCore import QObject, QProcess, Signal
+
+from ffstudio.platforms import IS_WINDOWS
 
 PACKAGE = 'pyvirtualcam'
 INSTALL_TITLE = 'Install pyvirtualcam?'
 INSTALL_TEXT = ('Sending the webcam picture to other apps needs pyvirtualcam, a small Python package (about 1 MB). '
-	'It is installed with pip into StudioFF\'s own Python environment and nowhere else.\n\n'
+	'It is installed into StudioFF\'s own Python environment and nowhere else.%s\n\n'
 	'It also needs a virtual camera driver: install OBS Studio and press its Start Virtual Camera button once. '
 	'Then pick "OBS Virtual Camera" as the camera in Zoom, Discord or Teams.')
+ADD_PIP_TEXT = ' That environment has no pip, Python\'s package installer (about 10 MB), so pip is added to it first.'
 NO_DRIVER_TEXT = 'No virtual camera found. Install OBS Studio and press its Start Virtual Camera button once, then try again.'
 
 
@@ -23,14 +28,35 @@ def is_installed() -> bool:
 	return importlib.util.find_spec(PACKAGE) is not None
 
 
+def install_commands() -> List[List[str]]:
+	"""the commands that put the package into the Python StudioFF runs on, one after the other. install.ps1 makes that
+	environment with uv when it can, and then it has no pip"""
+	python = sys.executable
+	if IS_WINDOWS and os.path.basename(python).lower() == 'pythonw.exe':
+		# the one with a console, its output can be read
+		python = os.path.join(os.path.dirname(python), 'python.exe')
+	pip = [ python, '-m', 'pip', 'install', '--disable-pip-version-check', PACKAGE ]
+	if importlib.util.find_spec('pip'):
+		return [ pip ]
+	uv = shutil.which('uv')
+	if uv:
+		return [ [ uv, 'pip', 'install', '--python', python, PACKAGE ] ]
+	return [ [ python, '-m', 'ensurepip' ], pip ]
+
+
+def install_text() -> str:
+	return INSTALL_TEXT % (ADD_PIP_TEXT if len(install_commands()) > 1 else '')
+
+
 class PackageInstaller(QObject):
-	"""pip install pyvirtualcam into the Python StudioFF runs on"""
+	"""installs pyvirtualcam into the Python StudioFF runs on"""
 	finished = Signal(bool, str)
 
 	def __init__(self, parent : Optional[QObject] = None) -> None:
 		super().__init__(parent)
 		self.process : Optional[QProcess] = None
 		self.output = ''
+		self.commands : List[List[str]] = []
 
 	def is_running(self) -> bool:
 		return self.process is not None
@@ -39,22 +65,30 @@ class PackageInstaller(QObject):
 		if self.process:
 			return
 		self.output = ''
+		self.commands = install_commands()
+		self.start_next()
+
+	def start_next(self) -> None:
+		program, *args = self.commands.pop(0)
 		self.process = QProcess(self)
 		self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
 		self.process.readyReadStandardOutput.connect(lambda: setattr(self, 'output', self.output + bytes(self.process.readAllStandardOutput().data()).decode(errors = 'replace')))
 		self.process.finished.connect(self.on_finished)
 		self.process.errorOccurred.connect(lambda error: self.on_finished(-1, None) if error == QProcess.ProcessError.FailedToStart else None)
-		self.process.start(sys.executable, [ '-m', 'pip', 'install', '--disable-pip-version-check', PACKAGE ])
+		self.process.start(program, args)
 
 	def on_finished(self, exit_code : int, _ : Any) -> None:
 		if not self.process:
 			return
 		self.process.deleteLater()
 		self.process = None
+		if exit_code == 0 and self.commands:
+			self.start_next()
+			return
 		importlib.invalidate_caches()
 		installed = exit_code == 0 and is_installed()
 		tail = '\n'.join(line for line in self.output.strip().splitlines()[-3:])
-		self.finished.emit(installed, '' if installed else (tail or 'pip exit code %d' % exit_code))
+		self.finished.emit(installed, '' if installed else (tail or 'The installer ended with exit code %d' % exit_code))
 
 
 class VirtualCamera:

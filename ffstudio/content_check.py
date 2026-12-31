@@ -35,6 +35,8 @@ DETECTORS = [
 ]
 LIMIT_PATTERN = r'return bool\(detection_score > ([0-9.]+)\)'
 
+VOTE_PATTERN = r'if is_nsfw_1 == is_nsfw_2:\s+return is_nsfw_1\s+is_nsfw_3 = detect_with_nsfw_3\(vision_frame\)\s+return is_nsfw_3\s*$'
+
 
 def numpy_max(detection) -> float:
 	import numpy
@@ -57,9 +59,9 @@ def read_limits() -> list:
 		if score_line not in source or not match:
 			return []
 		limits.append(float(match.group(1)))
-	# the vote, two of three, must be facefusion's too
+	# the vote must be facefusion's too: the first two when they agree, else the third, the same as two of three
 	vote = inspect.getsource(content_analyser.detect_nsfw)
-	if 'is_nsfw_1 and is_nsfw_2 or is_nsfw_1 and is_nsfw_3 or is_nsfw_2 and is_nsfw_3' not in vote:
+	if not re.search(VOTE_PATTERN, vote):
 		return []
 	return limits
 

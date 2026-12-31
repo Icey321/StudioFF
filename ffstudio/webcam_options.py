@@ -10,8 +10,7 @@ WEBCAM_DEFAULTS : Dict[str, Any] =\
 	'processors': [ 'face_swapper' ],
 	'face_selector_mode': 'many',
 	'face_mask_types': [ 'box' ],
-	# the api checks the pixel boost against the sizes of facefusion's default model, hyperswap at its own size is the
-	# quickest swap it takes (inswapper_128 at 128x128 is refused)
+	# hyperswap at its own size, a quick swap that still looks good
 	'face_swapper_model': 'hyperswap_1a_256',
 	'face_swapper_pixel_boost': '256x256'
 }

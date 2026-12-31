@@ -110,6 +110,7 @@ If `install.ps1` installed uv, remove it with `winget uninstall astral-sh.uv`.
 | `ffstudio/output_name.py` | File name tags (`{target}`, `{source}`, `{n}` …) and the output path they build |
 | `ffstudio/runner.py` | `QProcess` wrapper that parses FaceFusion's progress bar output |
 | `ffstudio/session.py` | Shared state: config, schema, option values, runner |
+| `ffstudio/crash_log.py` | Writes errors nobody caught and hard crashes to `crash.log` in the data folder |
 | `ffstudio/benchmark_report.py` | Draws the exported benchmark image (hardware, settings, results) |
 | `ffstudio/gif_run.py` | Runs inside the FaceFusion environment: GIF → video → FaceFusion → GIF, or a video copy → FaceFusion → animated WebP; `--finish` does only the last step after face mapping's passes |
 | `ffstudio/content_check.py` | Runs inside the FaceFusion environment: FaceFusion's NSFW filter on targets, without processing |
@@ -131,6 +132,7 @@ and `~/Library/Application Support/StudioFF` on macOS (versions before v0.40 use
 which is moved over on the first start). The preview
 folder only ever holds the latest frame and result (overwritten each time) and is deleted when the app
 closes. After **Stop** or a failed run, FaceFusion's temp folder for this machine is cleared too.
+If StudioFF crashes, `crash.log` in that folder says where.
 Set `FFSTUDIO_DATA_DIR` to use a different folder.
 
 ## Thanks

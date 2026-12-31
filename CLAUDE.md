@@ -5,8 +5,8 @@
   scratchpad. Nik's real settings (`%APPDATA%\StudioFF`) are NOT shielded from Claude: on
   2026-10-29 a test without it wiped his source faces, names and a face mapping.
 
-- StudioFF supports only the tested FaceFusion v4 commit (`TESTED_FACEFUSION_COMMIT`, now df9af39,
-  2026-12-25) and newer. FaceFusion v4 is not released, so nobody has an older one installed: when
+- StudioFF supports only the tested FaceFusion v4 commit (`TESTED_FACEFUSION_COMMIT`, now 3f1d1af,
+  2026-12-30) and newer. FaceFusion v4 is not released, so nobody has an older one installed: when
   FaceFusion changes, change StudioFF to match and move the tested commit up. Never add or keep code
   for older FaceFusion commits (Nik, 2026-10-30; restated 2026-11-24).
   Facts StudioFF relies on: the CLI output (`cli.0 ┬ module  message` log lines, `•` progress lines in
@@ -16,9 +16,11 @@
   "<source>:<face> ... to <lane>"` the source faces for them. FaceFusion's own default uses the first source only, so every
   run with sources passes `source_face_maps` (`face_mapping.py`) to blend them all. A source counts by its place in the
   whole `-s` list, audio included.
+  `--face-selector-genders` and `--face-selector-races` take lists and default to every choice; StudioFF's rows pick one
+  (`SINGLE_CHOICES` in `schema.py`), Any is every choice. `content_check.py` matches the text of FaceFusion's `detect_nsfw`
+  vote and loses its scores when that text changes.
   The Webcam page relies on the web API (`facefusion.py api`, the `started API on` log line, `FACEFUSION_API_KEY`):
-  `POST/PUT/DELETE /session`, `GET /capabilities`, `PUT /state` (pixel boost is checked against the default model's
-  sizes), `POST /assets?type=source` (64 to 4096 px a side), and the `/stream` WebSocket (subprotocol
+  `POST/PUT/DELETE /session`, `GET /capabilities`, `PUT /state` (pixel boost may be a size of any swapper model), `POST /assets?type=source` (64 to 4096 px a side), and the `/stream` WebSocket (subprotocol
   `access_token.<token>`, encoded image in, image out).
 
 - FaceFusion Install and FaceFusion Updates (check, Use Tested Version, Update to Latest, Go Back)

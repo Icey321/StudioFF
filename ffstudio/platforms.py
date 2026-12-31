@@ -4,7 +4,7 @@ import platform
 import signal
 import subprocess
 import sys
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 IS_WINDOWS = sys.platform == 'win32'
 IS_MAC = sys.platform == 'darwin'
@@ -27,6 +27,30 @@ def data_root() -> str:
 	if IS_MAC:
 		return os.path.join(os.path.expanduser('~'), 'Library', 'Application Support')
 	return os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
+
+
+def drive_root(path : str) -> str:
+	"""the drive, network share or, on linux and macos, mounted disk a file is on, '' for the system's own disk there"""
+	if IS_WINDOWS:
+		drive = os.path.splitdrive(os.path.abspath(path))[0]
+		return drive + os.sep if drive else ''
+	parts = os.path.abspath(path).split(os.sep)
+	for base, depth in [ ('/run/media/', 5), ('/media/', 4), ('/Volumes/', 3), ('/mnt/', 3) ]:
+		if path.startswith(base) and len(parts) > depth:
+			return os.sep.join(parts[:depth])
+	return ''
+
+
+def drive_is_off(path : Optional[str], known : Optional[Dict[str, bool]] = None) -> bool:
+	"""whether the drive of a file is not connected, so the file is not gone but out of reach. known keeps the answers of
+	drives already looked at, a network drive that is off takes a while to say so"""
+	root = drive_root(path) if path else ''
+	if not root:
+		return False
+	known = {} if known is None else known
+	if root not in known:
+		known[root] = not os.path.exists(root)
+	return known[root]
 
 
 def venv_python(env_dir : str) -> str:

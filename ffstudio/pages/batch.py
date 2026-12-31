@@ -20,7 +20,7 @@ from ffstudio.faces import FACE_CHECK_SAMPLES, FACE_GROUPS, MASK_GROUPS, PROBE_S
 from ffstudio.media import VideoReader, animation_extension, browse_dir, extension, is_animation, format_length, format_seconds, format_timecode, media_kind, needs_conversion, read_frame, thumbnail, to_pixmap, usable_path, video_length, write_image
 from ffstudio.nsfw import BLOCKED_TITLE, NsfwDialog, link_label, nsfw_link, show_blocked_bar
 from ffstudio.option_widgets import setting_locks, unused_locks
-from ffstudio.output_name import AUTOMATIC_TEMPLATE, build_output, unknown_tags
+from ffstudio.output_name import AUTOMATIC_TEMPLATE, build_output, is_untouched, output_stamp, replaced_original, unknown_tags, without_output
 from ffstudio.pages.models import format_size
 from ffstudio.pages.setup import SYSTEM_GROUPS, form_row
 from ffstudio.platforms import show_in_folder
@@ -1492,6 +1492,8 @@ class BatchPage(SourceSelection, QWidget):
 		if not self.running and not folder_is_writable(folder):
 			self.session.notify.emit('error', 'Cannot save to this folder', 'StudioFF cannot save to %s. Choose another output folder, such as Videos or Documents.' % folder)
 			return
+		if self.replaces_original([ item ]):
+			return
 		if os.path.isfile(item.get('output')) and not self.confirm_replace([ item ]):
 			return
 		item.pop('reason', None)
@@ -2406,10 +2408,10 @@ class BatchPage(SourceSelection, QWidget):
 			target_modified = os.path.getmtime(item.get('target'))
 		except OSError:
 			return
-		remembered = dict(self.session.config.get('batch_finished') or {})
+		remembered = without_output(self.session.config.get('batch_finished') or {}, item.get('output'))
 		key = self.finished_key(item)
 		remembered.pop(key, None)
-		remembered[key] = { 'output': item.get('output'), 'target_modified': target_modified, 'made_with': item.get('made_with') or self.made_with(item) }
+		remembered[key] = { 'output': item.get('output'), 'stamp': output_stamp(item.get('output')), 'target_modified': target_modified, 'made_with': item.get('made_with') or self.made_with(item) }
 		# the newest are kept, the list does not grow without end
 		while len(remembered) > FINISHED_REMEMBERED:
 			remembered.pop(next(iter(remembered)))
@@ -2420,7 +2422,8 @@ class BatchPage(SourceSelection, QWidget):
 		in the output folder and its target unchanged. Run Batch skips it, Run Selected and its ▶ button make it again"""
 		if item.get('status'):
 			return item
-		entry = (self.session.config.get('batch_finished') or {}).get(self.finished_key(item))
+		remembered = self.session.config.get('batch_finished') or {}
+		entry = remembered.get(self.finished_key(item))
 		output_dir = self.output_dir()
 		if not output_dir:
 			return item
@@ -2431,7 +2434,8 @@ class BatchPage(SourceSelection, QWidget):
 				made = item.get('replaces') and not item.get('repeated') and os.path.getmtime(item.get('output')) >= os.path.getmtime(item.get('target'))
 			except OSError:
 				made = False
-			if not made:
+			# a file remembered as the output of another face or target is not this one's
+			if not made or any(isinstance(other, dict) and other.get('output') == item.get('output') for other in remembered.values()):
 				return item
 			# its settings are not known, it counts as made with the ones shown now, other settings take ✓ away
 			made = dict(item, status = 'done', guessed = True)
@@ -2444,7 +2448,7 @@ class BatchPage(SourceSelection, QWidget):
 			unchanged = os.path.getmtime(item.get('target')) == entry.get('target_modified')
 		except OSError:
 			unchanged = False
-		if not inside or not unchanged or not os.path.isfile(output):
+		if not inside or not unchanged or not is_untouched(entry):
 			return item
 		if not entry.get('made_with') and self.made_with(item):
 			# remembered before settings were kept: it counts as made with the ones shown now
@@ -2909,18 +2913,31 @@ class BatchPage(SourceSelection, QWidget):
 				self.session.notify.emit('error', 'Cannot save to this folder', 'StudioFF cannot save to %s. Choose another output folder, such as Videos or Documents.' % folder)
 				return
 		replacing = [ item for item in items if os.path.isfile(item.get('output')) and self.item_status(item) not in [ 'skip', 'noface_skip', 'user_skip' ] ]
+		if self.replaces_original(replacing):
+			return
 		if replacing and not self.confirm_replace(replacing):
 			return
 		self.selected_only = selected
 		self.start_clock()
 		self.run_batch()
 
+	def replaces_original(self, items : List[Dict[str, Any]]) -> bool:
+		"""refuses outputs that would be saved over their own target or face"""
+		originals = [ original for original in (replaced_original(item.get('output'), [ item.get('target') ] + list(item.get('sources') or [])) for item in items) if original ]
+		if originals:
+			more = ' and (%d) more' % (len(originals) - 1) if len(originals) > 1 else ''
+			self.session.notify.emit('error', 'This would replace your originals' if more else 'This would replace your original', 'The result would be saved over %s%s. Choose another file name or output folder.' % (os.path.basename(originals[0]), more))
+		return bool(originals)
+
 	def confirm_replace(self, replacing : List[Dict[str, Any]]) -> bool:
 		"""asks before outputs replace files that are already in the output folder"""
 		names = [ item.get('name') for item in replacing ]
 		shown = '\n'.join('•  ' + name for name in names[:8]) + ('\n…and %d more' % (len(names) - 8) if len(names) > 8 else '')
+		targets = { os.path.normcase(os.path.abspath(item.get('target'))) for item in self.items }
+		used = sum(1 for item in replacing if os.path.normcase(os.path.abspath(item.get('output'))) in targets)
+		warning = '\n\n(%d) of them %s also a target in this list.' % (used, 'is' if used == 1 else 'are') if used else ''
 		count = 'This file is' if len(names) == 1 else 'These %d files are' % len(names)
-		box = MessageBox('Replace existing files?', '%s already in the output folder and the batch would replace %s:\n\n%s\n\nAdd {n} to the file name to keep both.' % (count, 'it' if len(names) == 1 else 'them', shown), self.window())
+		box = MessageBox('Replace existing files?', '%s already in the output folder and the batch would replace %s:\n\n%s%s\n\nAdd {n} to the file name to keep both.' % (count, 'it' if len(names) == 1 else 'them', shown, warning), self.window())
 		box.yesButton.setText('Replace')
 		box.cancelButton.setText('Cancel')
 		return bool(box.exec())

@@ -1,8 +1,8 @@
 import os
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ffstudio.media import media_kind
+from ffstudio.media import media_kind, original_path
 
 # tag, what it stands for
 NAME_TAGS : List[Tuple[str, str]] =\
@@ -115,3 +115,45 @@ def build_output(template : str, values : Dict[str, str], output_dir : str, fall
 		folder = os.path.join(output_dir, clean_name(values.get('source') or '') or 'No source', kind)
 		path, replaces = build_output_path(template, values, folder, fallback_ext, taken)
 	return path, replaces
+
+
+def same_file(path : str, other : str) -> bool:
+	if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(other)):
+		return True
+	try:
+		# the same file by another way, a drive letter and its network path say
+		return os.path.samefile(path, other)
+	except OSError:
+		return False
+
+
+def replaced_original(output : str, paths : List[str]) -> str:
+	"""which of a run's own files, its target and sources, the output would replace, '' for none. a copy StudioFF made of a
+	file it had to convert counts as the file it was made from"""
+	if not os.path.exists(output):
+		return ''
+	return next((original for path in paths for original in dict.fromkeys([ path, original_path(path) ]) if same_file(output, original)), '')
+
+
+# the outputs made before, remembered as { key: { 'output': path, 'stamp': output_stamp, ... } }
+
+def output_stamp(path : str) -> Optional[List[float]]:
+	"""size and time of an output, which tell whether another run or program wrote over it since"""
+	try:
+		stat = os.stat(path)
+	except OSError:
+		return None
+	return [ stat.st_size, stat.st_mtime ]
+
+
+def is_untouched(entry : Dict[str, Any]) -> bool:
+	"""whether a remembered output is still the file that was made. one remembered before stamps were kept counts as such"""
+	stamp = output_stamp(entry.get('output') or '')
+	kept = entry.get('stamp')
+	# some drives keep times to 2 seconds only
+	return bool(stamp) and (not kept or stamp[0] == kept[0] and abs(stamp[1] - kept[1]) <= 2)
+
+
+def without_output(remembered : Dict[str, Any], output : str) -> Dict[str, Any]:
+	"""the remembered outputs less those at this path, it holds something new now"""
+	return { key: entry for key, entry in remembered.items() if not isinstance(entry, dict) or entry.get('output') != output }
