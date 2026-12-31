@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import threading
 from functools import lru_cache
+from math import gcd
 from typing import List, Optional, Tuple
 
 import cv2
@@ -51,8 +52,8 @@ def copy_location(path : str) -> Optional[Tuple[str, str]]:
 		modified = os.path.getmtime(path)
 	except OSError:
 		return None
-	# a folder per file and version (video copies of animated webps made before the see-through parts were kept differ), so two photo.avif files in different folders do not meet
-	folder = os.path.join(CONVERTED_DIR, hashlib.sha1(('%s|%f%s' % (os.path.abspath(path), modified, '|alpha' if copy_extension == '.mp4' else '')).encode()).hexdigest()[:16])
+	# a folder per file and version (video copies of animated webps made before the see-through parts were kept, or with the wrong length, differ), so two photo.avif files in different folders do not meet
+	folder = os.path.join(CONVERTED_DIR, hashlib.sha1(('%s|%f%s' % (os.path.abspath(path), modified, '|alpha|timed' if copy_extension == '.mp4' else '')).encode()).hexdigest()[:16])
 	return folder, os.path.join(folder, os.path.splitext(os.path.basename(path))[0] + copy_extension)
 
 
@@ -181,6 +182,25 @@ def frame_count(path : str, modified : float) -> int:
 		return 1
 
 
+def frame_timing(durations : List[int]) -> Tuple[str, List[int]]:
+	"""the frame rate for a video of these frames, given how long each shows in ms, and how many times each is written.
+	the video is as long as the frames together"""
+	total = sum(durations)
+	if max(durations) - min(durations) <= 1:
+		# one steady rate, 30 frames a second is kept as 33, 33 and 34 ms
+		return '%d/%d' % (len(durations) * 1000, total), [ 1 ] * len(durations)
+	# beyond 50 frames a second the repeats only make the video bigger
+	step = max(gcd(*durations), 20)
+	counts = []
+	elapsed = written = 0
+	for duration in durations:
+		# counted from the start, so what is rounded off one frame goes to the next. a frame shorter than a step can be left out
+		elapsed += duration
+		counts.append(round(elapsed / step) - written)
+		written += counts[-1]
+	return '1000/%d' % step, counts
+
+
 def animation_to_video(path : str, video_path : str) -> bool:
 	"""the animated webp as a lossless h264 video, which facefusion and ffmpeg can read (ffmpeg 7.0 cannot decode animated
 	webp, pillow can). frames shown longer than others are repeated, so the timing holds at one frame rate"""
@@ -188,8 +208,6 @@ def animation_to_video(path : str, video_path : str) -> bool:
 	if not ffmpeg:
 		return False
 	try:
-		from math import gcd
-
 		from PIL import Image, ImageSequence
 
 		with Image.open(path) as image:
@@ -200,31 +218,27 @@ def animation_to_video(path : str, video_path : str) -> bool:
 				frame.load()
 				see_through = see_through or frame.convert('RGBA').getchannel('A').getextrema()[0] < 255
 				durations.append(max(10, int(frame.info.get('duration') or 100)))
-			step = 0
-			for duration in durations:
-				step = gcd(step, duration)
-			# beyond 50 frames a second the repeats only make the video bigger
-			step = max(step, 20)
+			rate, counts = frame_timing(durations)
 			width, height = image.size
 			temp_path = video_path + '.part.mp4'
 			# yuv444 at qp 0 is lossless and, unlike yuv420, takes odd sizes
-			process = subprocess.Popen([ ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', '%dx%d' % (width, height), '-r', '1000/%d' % step, '-i', '-', '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv444p', temp_path ], stdin = subprocess.PIPE, stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL, creationflags = CREATE_NO_WINDOW)
+			process = subprocess.Popen([ ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', '%dx%d' % (width, height), '-r', rate, '-i', '-', '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv444p', temp_path ], stdin = subprocess.PIPE, stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL, creationflags = CREATE_NO_WINDOW)
 			# the see-through parts go into a second video beside the first, gif_run.py puts them back on the result
 			alpha_path = video_path + ALPHA_SUFFIX
 			alpha_process = None
 			if see_through:
-				alpha_process = subprocess.Popen([ ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', '%dx%d' % (width, height), '-r', '1000/%d' % step, '-i', '-', '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'gray', '-f', 'mp4', alpha_path + '.part' ], stdin = subprocess.PIPE, stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL, creationflags = CREATE_NO_WINDOW)
+				alpha_process = subprocess.Popen([ ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', '%dx%d' % (width, height), '-r', rate, '-i', '-', '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'gray', '-f', 'mp4', alpha_path + '.part' ], stdin = subprocess.PIPE, stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL, creationflags = CREATE_NO_WINDOW)
 			elif os.path.isfile(alpha_path):
 				os.remove(alpha_path)
 			try:
-				for frame, duration in zip(ImageSequence.Iterator(image), durations):
+				for frame, count in zip(ImageSequence.Iterator(image), counts):
 					rgba = frame.convert('RGBA')
 					# see-through parts become white, a video has no transparency
 					canvas = Image.new('RGBA', rgba.size, (255, 255, 255, 255))
 					canvas.alpha_composite(rgba)
 					data = canvas.convert('RGB').tobytes()
 					alpha_data = rgba.getchannel('A').tobytes() if alpha_process else b''
-					for _ in range(max(1, round(duration / step))):
+					for _ in range(count):
 						process.stdin.write(data)
 						if alpha_process:
 							alpha_process.stdin.write(alpha_data)
@@ -339,8 +353,9 @@ def read_image(path : str) -> Optional[numpy.ndarray]:
 	# cv2.imread cannot open non ascii paths on windows
 	try:
 		data = numpy.fromfile(path, dtype = numpy.uint8)
+		# opencv raises for an empty file, and gives None for one that is no picture
 		return cv2.imdecode(data, cv2.IMREAD_COLOR)
-	except (OSError, ValueError):
+	except (OSError, ValueError, cv2.error):
 		return None
 
 

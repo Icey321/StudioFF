@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import json
 import os
 import re
@@ -74,6 +75,39 @@ def run_git(root : str, args : List[str]) -> Optional[str]:
 	except (OSError, subprocess.SubprocessError):
 		return None
 	return output.stdout.strip() if output.returncode == 0 and output.stdout.strip() else None
+
+
+def read_facefusion_commit(root : str) -> str:
+	"""the commit of a facefusion git checkout, read from git's files because it is asked for often. empty when unknown"""
+	git_dir = os.path.join(root, '.git')
+	try:
+		with open(os.path.join(git_dir, 'HEAD'), encoding = 'utf-8') as head_file:
+			head = head_file.read().strip()
+		if not head.startswith('ref: '):
+			return head
+		name = head[5:]
+		if os.path.isfile(os.path.join(git_dir, name)):
+			with open(os.path.join(git_dir, name), encoding = 'utf-8') as ref_file:
+				return ref_file.read().strip()
+		with open(os.path.join(git_dir, 'packed-refs'), encoding = 'utf-8') as packed_file:
+			return next((line.split(' ')[0] for line in packed_file if line.strip().endswith(' ' + name)), '')
+	except (OSError, ValueError):
+		return ''
+
+
+def facefusion_stamp(root : str) -> str:
+	"""changes whenever a python file of facefusion or its facefusion.ini does, is added or is gone"""
+	paths = [ os.path.join(root, 'facefusion.ini') ]
+	for folder, _, names in os.walk(os.path.join(root, 'facefusion')):
+		paths += [ os.path.join(folder, name) for name in names if name.endswith('.py') ]
+	digest = hashlib.sha1()
+	for path in sorted(paths):
+		try:
+			stat = os.stat(path)
+		except OSError:
+			continue
+		digest.update(('%s|%d|%d\n' % (os.path.relpath(path, root), stat.st_size, stat.st_mtime_ns)).encode('utf-8', 'surrogatepass'))
+	return digest.hexdigest()
 
 
 def read_facefusion_build(root : str) -> Dict[str, str]:

@@ -6,7 +6,7 @@ import re
 import shutil
 import time
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy
@@ -1985,6 +1985,11 @@ class StudioPage(SourceSelection, QWidget):
 		self.end_pause()
 		self.session.runner.stop()
 
+	def prepare_target(self, then : Callable[[], None]) -> None:
+		"""makes the target gif's video, then goes on, unless another target was chosen meanwhile"""
+		target = self.target_path
+		self.session.prepare_facefusion_video(target, then, lambda: self.target_path == target)
+
 	def start(self) -> None:
 		if not self.validate():
 			return
@@ -1996,7 +2001,7 @@ class StudioPage(SourceSelection, QWidget):
 			return
 		if self.mapping_passes() and not self.session.facefusion_video_ready(self.target_path):
 			# a gif's passes run on its video, made off the ui thread first
-			self.session.prepare_facefusion_video(self.target_path, self.start)
+			self.prepare_target(self.start)
 			return
 		self.live_timer.stop()
 		self.live_pending = False
@@ -2210,7 +2215,7 @@ class StudioPage(SourceSelection, QWidget):
 			return
 		if not self.session.facefusion_video_ready(self.target_path):
 			# a gif's frame is read from its video, made off the ui thread first
-			self.session.prepare_facefusion_video(self.target_path, self.preview_frame)
+			self.prepare_target(self.preview_frame)
 			return
 		frame = self.preview_source_frame()
 		if frame is None:
@@ -2285,6 +2290,8 @@ class StudioPage(SourceSelection, QWidget):
 		if self.leaves_everyone():
 			# no passes either way, but this run keeps the face processors out
 			data['leave_everyone'] = True
+		if self.session.facefusion_change():
+			data['facefusion'] = self.session.facefusion_change()
 		return settings_tag(data)
 
 	@staticmethod
@@ -2898,7 +2905,7 @@ class StudioPage(SourceSelection, QWidget):
 			self.session.notify.emit('error', 'FaceFusion not set up', 'Open Settings first, face detection runs in its environment.')
 			return
 		if not self.session.facefusion_video_ready(self.target_path):
-			self.session.prepare_facefusion_video(self.target_path, self.find_people)
+			self.prepare_target(self.find_people)
 			return
 		start = end = None
 		if media_kind(self.target_path) == 'video':
@@ -2986,7 +2993,7 @@ class StudioPage(SourceSelection, QWidget):
 		# facefusion's face selector map swaps everyone in one run, only when nobody is left unchanged: a run that
 		# matches faces to the closest person has no way to keep a look-alike of a mapped person as they are
 		together = not passes[0].get('many') and len(passes) == len(self.mapping_card.active_people())
-		self.chain = { 'id': self.chain_id, 'passes': passes, 'located': [], 'steps': [], 'index': 0, 'target': target, 'output': output_path, 'info': info, 'preview': preview, 'video': video, 'animation': animation, 'together': together, 'scans': self.reused_scans(info) if preview else {}, 'started': time.monotonic() }
+		self.chain = { 'id': self.chain_id, 'passes': passes, 'located': [], 'steps': [], 'index': 0, 'target': target, 'output': output_path, 'info': info, 'preview': preview, 'video': video, 'animation': animation, 'trim': self.session.option_args({ dest: self.session.values.get(dest) for dest in [ 'media_start', 'media_end' ] }), 'together': together, 'scans': self.reused_scans(info) if preview else {}, 'started': time.monotonic() }
 		self.pending_info = info
 		self.refresh_run_buttons()
 		self.locate_next()
@@ -3178,7 +3185,7 @@ class StudioPage(SourceSelection, QWidget):
 			started = self.session.run_python(self.chain_task(step), args, self.session.facefusion_root, preview = chain.get('preview'))
 		elif step.get('kind') == 'animate':
 			video = chain.get('steps')[chain.get('index') - 1].get('output')
-			args = [ os.path.join(APP_DIR, 'gif_run.py'), '--finish', video, step.get('output'), chain.get('animation') ]
+			args = [ os.path.join(APP_DIR, 'gif_run.py'), '--finish', video, step.get('output'), chain.get('animation') ] + chain.get('trim')
 			started = self.session.run_python(self.chain_task(step), args, self.session.facefusion_root)
 		else:
 			started = self.launch_step(step)
@@ -3324,7 +3331,7 @@ class StudioPage(SourceSelection, QWidget):
 			self.session.notify.emit('warning', 'FaceFusion not ready', 'Its options are not loaded yet. Try again in a moment, or see the FaceFusion page.')
 			return
 		if not self.session.facefusion_video_ready(self.target_path):
-			self.session.prepare_facefusion_video(self.target_path, self.check_target_faces)
+			self.prepare_target(self.check_target_faces)
 			return
 		start = end = None
 		if media_kind(self.target_path) == 'video':

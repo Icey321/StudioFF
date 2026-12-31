@@ -39,8 +39,9 @@ def plain_log_line(line : str) -> str:
 WORKER_RESULT_PREFIX = 'PREVIEW_DONE '
 # the worker lets go of its models after this long without a preview, unless Settings say otherwise
 WORKER_IDLE_MINUTES = 5
-# after this many failures in a row previews go back to starting facefusion.py each time
+# after this many failures in a row previews go back to starting facefusion.py each time, until the worker gets another try
 WORKER_FAILURE_LIMIT = 2
+WORKER_RETRY_SECONDS = 120
 # a stopped preview finishes in the background so the models stay loaded, unless it still runs this long after
 WORKER_CANCEL_SECONDS = 30
 
@@ -255,6 +256,7 @@ class PreviewWorker(QObject):
 		# the newest request, held back while the worker still finishes a stopped preview, so stopped ones never pile up
 		self.held_line = ''
 		self.failures = 0
+		self.failed_at = 0.0
 		self.idle_minutes = WORKER_IDLE_MINUTES
 		self.idle_timer = QTimer(self)
 		self.idle_timer.setSingleShot(True)
@@ -273,8 +275,16 @@ class PreviewWorker(QObject):
 	def is_running(self) -> bool:
 		return self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning
 
-	def is_usable(self) -> bool:
-		return self.failures < WORKER_FAILURE_LIMIT
+	def is_usable(self, python_path : str, facefusion_root : str) -> bool:
+		"""false for a while after it failed several times in a row: what made it fail, such as full memory, can pass"""
+		if self.key != (python_path, facefusion_root):
+			# another facefusion or environment, the failures were not its own
+			self.failures = 0
+		return self.failures < WORKER_FAILURE_LIMIT or time.monotonic() - self.failed_at > WORKER_RETRY_SECONDS
+
+	def count_failure(self) -> None:
+		self.failures += 1
+		self.failed_at = time.monotonic()
 
 	def run(self, python_path : str, facefusion_root : str, environment : Optional[QProcessEnvironment], args : List[str], script : str = 'facefusion.py') -> None:
 		self.idle_timer.stop()
@@ -286,7 +296,7 @@ class PreviewWorker(QObject):
 			self.start(python_path, facefusion_root, environment)
 		if self.process is None:
 			# it failed to start, the runner makes the preview with facefusion.py instead
-			self.failures += 1
+			self.count_failure()
 			self.done.emit(None)
 			return
 		self.request_id += 1
@@ -390,7 +400,10 @@ class PreviewWorker(QObject):
 			return
 		self.running_id = None
 		exit_code = result.get('code')
-		self.failures = 0 if exit_code is not None else self.failures + 1
+		if exit_code is None:
+			self.count_failure()
+		else:
+			self.failures = 0
 		if self.idle_minutes > 0:
 			self.idle_timer.start()
 		self.done.emit(exit_code)
@@ -409,5 +422,5 @@ class PreviewWorker(QObject):
 		self.held_line = ''
 		if self.running_id is not None:
 			self.running_id = None
-			self.failures += 1
+			self.count_failure()
 			self.done.emit(None)

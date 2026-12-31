@@ -7,7 +7,7 @@ A video target (such as the copy studio makes of an animated WebP) is run as it 
 and turned into a looping GIF or animated WebP, whichever the output path names.
 
 usage: python gif_run.py <target_gif_or_video> <output_gif_or_webp> <work_dir> -- <facefusion run args without -t / -o>
-       python gif_run.py --finish <video> <output_gif_or_webp> <target_gif_or_video>   (face mapping's last step)
+       python gif_run.py --finish <video> <output_gif_or_webp> <target_gif_or_video> [<facefusion run args>]   (face mapping's last step)
 preview_worker.py imports run_gif to make the same run on the models it keeps loaded
 """
 import os
@@ -58,13 +58,23 @@ def run_gif(argv : List[str], run_facefusion : Callable[[List[str]], int]) -> in
 		if exit_code or not os.path.isfile(temp_output):
 			return exit_code or 1
 
-		return video_to_animation(ffmpeg, temp_output, output_path, target_path)
+		return video_to_animation(ffmpeg, temp_output, output_path, target_path, trim_filter(facefusion_args))
 	finally:
 		shutil.rmtree(work_dir, ignore_errors = True)
 
 
-def video_to_animation(ffmpeg : str, video_path : str, output_path : str, target_path : str) -> int:
-	"""turns facefusion's video back into a looping gif or animated webp, cropped to the size of the target"""
+def trim_filter(facefusion_args : List[str]) -> str:
+	"""the ffmpeg filter that keeps the frames --media-start and --media-end keep of the target, empty when it is not trimmed"""
+	limits = []
+	for flag, name in [ ('--media-start', 'start_frame'), ('--media-end', 'end_frame') ]:
+		if flag in facefusion_args[:-1]:
+			limits.append('%s=%d' % (name, int(facefusion_args[facefusion_args.index(flag) + 1])))
+	return 'trim=%s,setpts=PTS-STARTPTS,' % ':'.join(limits) if limits else ''
+
+
+def video_to_animation(ffmpeg : str, video_path : str, output_path : str, target_path : str, alpha_trim : str = '') -> int:
+	"""turns facefusion's video back into a looping gif or animated webp, cropped to the size of the target. the video is
+	trimmed already, alpha_trim (see trim_filter) does the same to the see-through parts of the whole target"""
 	webp_output = output_path.lower().endswith('.webp')
 	print('Converting result to ' + ('animated WebP' if webp_output else 'GIF'), flush = True)
 	size = result_size(probe_size(ffmpeg, target_path), probe_size(ffmpeg, video_path), target_path.lower().endswith('.gif'))
@@ -77,7 +87,7 @@ def video_to_animation(ffmpeg : str, video_path : str, output_path : str, target
 	# media.animation_to_video keeps the see-through parts of an animated webp in a second video beside the copy
 	alpha_path = target_path + '.alpha.mp4'
 	if webp_output and os.path.isfile(alpha_path):
-		encode_args = [ '-i', alpha_path, '-filter_complex', '[0:v]' + crop + 'format=rgb24[c];[1:v]' + alpha_scale + 'format=gray[a];[c][a]alphamerge,format=rgba', '-c:v', 'libwebp_anim', '-quality', '90', '-loop', '0' ]
+		encode_args = [ '-i', alpha_path, '-filter_complex', '[0:v]' + crop + 'format=rgb24[c];[1:v]' + alpha_trim + alpha_scale + 'format=gray[a];[c][a]alphamerge,format=rgba', '-c:v', 'libwebp_anim', '-quality', '90', '-loop', '0' ]
 	elif webp_output:
 		encode_args = [ '-vf', crop + 'null', '-c:v', 'libwebp_anim', '-quality', '90', '-loop', '0' ]
 	else:
@@ -127,13 +137,13 @@ def flag_alpha(webp_path : str) -> None:
 
 
 def finish(argv : List[str]) -> int:
-	"""--finish <video> <output_gif_or_webp> <target>: only the last step, for a face mapping that ran its passes on the video"""
+	"""--finish <video> <output_gif_or_webp> <target> [<facefusion run args>]: only the last step, for a face mapping that ran its passes on the video"""
 	ffmpeg = shutil.which('ffmpeg')
 	if not ffmpeg:
 		print('ffmpeg was not found on PATH, it is needed to convert GIF files', flush = True)
 		return 1
-	video_path, output_path, target_path = argv
-	return video_to_animation(ffmpeg, video_path, output_path, target_path)
+	video_path, output_path, target_path = argv[:3]
+	return video_to_animation(ffmpeg, video_path, output_path, target_path, trim_filter(argv[3:]))
 
 
 def probe_size(ffmpeg : str, path : str):

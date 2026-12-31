@@ -2389,6 +2389,8 @@ class BatchPage(SourceSelection, QWidget):
 		values = { dest: value for dest, value in self.store.values.items() if schema.options.get(dest, {}).get('group') not in SYSTEM_GROUPS }
 		if self.reference_mode():
 			values['reference_pick'] = self.reference_pick(item.get('target'))
+		if self.session.facefusion_change():
+			values['facefusion'] = self.session.facefusion_change()
 		return hashlib.sha1(json.dumps(values, sort_keys = True, default = str).encode('utf-8')).hexdigest()[:16]
 
 	def same_settings(self, item : Dict[str, Any], made_with : Optional[str]) -> bool:

@@ -52,7 +52,10 @@ def compose(base : numpy.ndarray, passes : list) -> numpy.ndarray:
 
 
 def read_image(path : str):
-	return cv2.imdecode(numpy.fromfile(path, dtype = numpy.uint8), cv2.IMREAD_COLOR)
+	try:
+		return cv2.imdecode(numpy.fromfile(path, dtype = numpy.uint8), cv2.IMREAD_COLOR)
+	except (OSError, cv2.error):
+		return None
 
 
 def compose_image(base_path : str, output_path : str, settings : dict, pass_paths : list) -> int:

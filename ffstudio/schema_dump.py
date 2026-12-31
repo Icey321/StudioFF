@@ -5,7 +5,7 @@ Builds FaceFusion's own argparse program and dumps every option of the
 `run` command as JSON, so the UI can render controls that always match the
 installed FaceFusion version.
 
-usage: python schema_dump.py <facefusion_root> <output_json> [config_path]
+usage: python schema_dump.py <facefusion_root> <output_json> [config_path] [facefusion_stamp]
 """
 import json
 import os
@@ -143,6 +143,8 @@ def main():
 	facefusion_root = os.path.abspath(sys.argv[1])
 	output_path = os.path.abspath(sys.argv[2])
 	config_path = sys.argv[3] if len(sys.argv) > 3 else 'facefusion.ini'
+	# read now, build_options puts its own arguments in sys.argv
+	stamp = sys.argv[4] if len(sys.argv) > 4 else ''
 
 	os.chdir(facefusion_root)
 	sys.path.insert(0, facefusion_root)
@@ -199,6 +201,8 @@ def main():
 		'version': metadata.get('version'),
 		'python': sys.version.split()[0],
 		'facefusion_root': facefusion_root,
+		# what facefusion's files were when they were read, StudioFF reads them again once that differs
+		'facefusion_stamp': stamp,
 		'formats':
 		{
 			'audio': to_json_value(facefusion.choices.audio_formats),

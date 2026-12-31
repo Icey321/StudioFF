@@ -731,7 +731,17 @@ class BenchmarkPage(QWidget):
 		self.refresh_table()
 
 	def clear_history(self) -> None:
+		"""removes every result after asking"""
+		count = len(self.session.config.get('benchmark_history') or [])
+		if not count:
+			return
+		box = MessageBox('Clear All Results?', 'This deletes (%d) benchmark result%s.\n\nThis cannot be undone.' % (count, '' if count == 1 else 's'), self.window())
+		box.yesButton.setText('Clear Results')
+		box.cancelButton.setText('Cancel')
+		if not box.exec():
+			return
 		self.session.config.set('benchmark_history', [])
+		self.session.save()
 		self.refresh_table()
 
 	def fit_table_rows(self) -> None:

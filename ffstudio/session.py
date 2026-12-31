@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -14,12 +15,14 @@ from PySide6.QtCore import QObject, Signal
 
 from ffstudio import FACEFUSION_MANAGEMENT
 from ffstudio.config import APP_DIR, DATA_DIR, PREVIEW_DIR, SCHEMA_FILE, AppConfig
-from ffstudio.environment import create_process_environment, is_facefusion_root, probe_python_version, version_tuple
+from ffstudio.environment import create_process_environment, facefusion_stamp, is_facefusion_root, probe_python_version, read_facefusion_commit, version_tuple
 from ffstudio.media import GIF_EXTENSIONS, extension, gif_as_video, gif_video_path, media_kind, needs_conversion, read_facefusion_frame, usable_path
 from ffstudio.runner import RED_LINES, PreviewWorker, ProcessRunner
 from ffstudio.schema import Schema, build_option_args, effective_option_values, schema_is_stale
 
 MINIMUM_PYTHON = (3, 13)
+# the installed facefusion commit is asked for per output in a list, it is read again after this long
+COMMIT_SECONDS = 2
 # facefusion's video content check reports its running result as "rate = <percent>", above 10 the target is blocked
 CONTENT_RATE_PATTERN = re.compile(r'rate = ([\d.]+)')
 CONTENT_RATE_LIMIT = 10.0
@@ -197,8 +200,11 @@ class Session(QObject):
 		self.batch_running = False
 		self.background = BackgroundWork(self)
 		# the gifs whose video is being made, with what waits for it, and the ones it could not be made of
-		self.gif_waiting : Dict[str, List[Callable[[], None]]] = {}
+		self.gif_waiting : Dict[str, List[Tuple[Callable[[], None], Optional[Callable[[], bool]]]]] = {}
 		self.gif_failed : set = set()
+		# the installed facefusion commit and when it was read
+		self.commit = ''
+		self.commit_read = float('-inf')
 		self.init_values()
 
 	# configuration
@@ -213,6 +219,16 @@ class Session(QObject):
 
 	def is_configured(self) -> bool:
 		return is_facefusion_root(self.facefusion_root) and os.path.isfile(self.python_path)
+
+	def facefusion_change(self) -> str:
+		"""the facefusion commit for the tags results are remembered by, so another facefusion makes them anew. empty on the
+		commit StudioFF first saw, which keeps the results remembered before their tags had one"""
+		if time.monotonic() - self.commit_read > COMMIT_SECONDS:
+			self.commit_read = time.monotonic()
+			self.commit = read_facefusion_commit(self.facefusion_root) if self.facefusion_root else ''
+		if self.commit and not self.config.get('first_facefusion_commit'):
+			self.config.set('first_facefusion_commit', self.commit)
+		return self.commit if self.commit != self.config.get('first_facefusion_commit') else ''
 
 	def facefusion_video(self, path : str) -> str:
 		"""the video facefusion runs on for a gif (made once and kept, see gif_run.py), the path itself for any other file,
@@ -231,27 +247,28 @@ class Session(QObject):
 		video_path = gif_video_path(path, GIF_VIDEO_DIR)
 		return not video_path or os.path.isfile(video_path)
 
-	def prepare_facefusion_video(self, path : str, then : Callable[[], None]) -> None:
+	def prepare_facefusion_video(self, path : str, then : Callable[[], None], wanted : Optional[Callable[[], bool]] = None) -> None:
 		"""calls then once facefusion_video answers at once: right away, or once the gif's video is made off the ui thread.
-		then is called once however often it is asked for meanwhile"""
+		then is called once however often it is asked for meanwhile, and not at all when wanted says no by then"""
 		if self.facefusion_video_ready(path):
 			then()
 			return
 		if path in self.gif_waiting:
 			# its video is being made already
-			if then not in self.gif_waiting[path]:
-				self.gif_waiting[path].append(then)
+			if then not in [ waiting for waiting, _ in self.gif_waiting[path] ]:
+				self.gif_waiting[path].append((then, wanted))
 			return
-		self.gif_waiting[path] = [ then ]
+		self.gif_waiting[path] = [ (then, wanted) ]
 		self.notify.emit('info', 'Preparing the GIF', 'Turning %s into a video for FaceFusion…' % os.path.basename(path))
 		self.background.run(lambda: self.facefusion_video(path), lambda video: self.on_gif_video(path, video), '')
 
 	def on_gif_video(self, path : str, video : str) -> None:
 		if not video:
 			self.gif_failed.add(path)
-		for then in self.gif_waiting.pop(path, []):
+		for then, wanted in self.gif_waiting.pop(path, []):
 			try:
-				then()
+				if not wanted or wanted():
+					then()
 			except Exception:
 				# one waiting page failing must not leave the others waiting for good
 				traceback.print_exc()
@@ -347,7 +364,7 @@ class Session(QObject):
 		self.schema_log.clear()
 		script = os.path.join(APP_DIR, 'schema_dump.py')
 		self.schema_loading.emit(True)
-		self.schema_runner.start(self.python_path, [ script, self.facefusion_root, SCHEMA_FILE ], self.facefusion_root, create_process_environment(self.python_path))
+		self.schema_runner.start(self.python_path, [ script, self.facefusion_root, SCHEMA_FILE, 'facefusion.ini', facefusion_stamp(self.facefusion_root) ], self.facefusion_root, create_process_environment(self.python_path))
 		return True
 
 	def on_schema_finished(self, exit_code : int, _ : float) -> None:
@@ -390,7 +407,7 @@ class Session(QObject):
 		# gif_run.py hands facefusion an output.mp4 of its own
 		self.facefusion_output = 'output.mp4' if os.path.basename(script) == 'gif_run.py' else next((command_args[index + 1] for index in reversed(range(len(command_args) - 1)) if command_args[index] in [ '-o', '--output-path' ]), '')
 		environment = create_process_environment(self.python_path)
-		if (preview or keep_loaded) and os.path.basename(script) in [ 'facefusion.py', 'gif_run.py' ] and self.preview_worker.is_usable():
+		if (preview or keep_loaded) and os.path.basename(script) in [ 'facefusion.py', 'gif_run.py' ] and self.preview_worker.is_usable(self.python_path, self.facefusion_root):
 			# Stop on a whole run quits the worker, it would go on making the run unseen
 			return self.runner.start_on_worker(self.preview_worker, self.python_path, [ script ] + command_args, self.facefusion_root, environment, keeps_on_stop = preview)
 		if not preview:

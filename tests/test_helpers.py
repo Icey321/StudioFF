@@ -19,16 +19,17 @@ from unittest import mock
 
 from ffstudio import config, gif_run, virtual_camera
 from ffstudio.config import AppConfig, migrate_data_dir
-from ffstudio.environment import is_newer_version
+from ffstudio.environment import facefusion_stamp, is_newer_version, read_facefusion_commit
 from ffstudio.face_mapping import SELECTED, pass_distance, person_face_maps, plan_passes, source_face_maps
-from ffstudio.media import VideoReader, format_seconds
+from ffstudio.media import VideoReader, animation_to_video, format_seconds, frame_timing, read_frame, read_image
 from ffstudio.output_name import build_output, build_output_path, clean_name, expand, replaced_original, unknown_tags
 from ffstudio.pages.batch import BatchPage
+from ffstudio.pages.benchmark import BenchmarkPage
 from ffstudio.pages.studio import SourceSelection, StudioPage
 from ffstudio.platforms import drive_is_off
-from ffstudio.runner import PreviewWorker, ProcessRunner
-from ffstudio.schema import Schema, build_option_args, effective_option_values, run_value
-from ffstudio.session import OptionStore, load_values
+from ffstudio.runner import WORKER_RETRY_SECONDS, PreviewWorker, ProcessRunner
+from ffstudio.schema import Schema, build_option_args, effective_option_values, run_value, schema_is_stale
+from ffstudio.session import OptionStore, Session, load_values
 from ffstudio.stream_client import FrameGate, allowed_api_keys, api_state_values, upload_ready_path
 from ffstudio.webcam_options import webcam_locks
 from ffstudio import video_export, video_images
@@ -1251,6 +1252,36 @@ class AnimationResultTest(unittest.TestCase):
 		self.assertEqual(pathlib.Path(output).read_text(), 'old')
 		self.assertFalse(os.path.exists(output + '.part'))
 
+	def test_a_trimmed_see_through_webp(self) -> None:
+		# see-through for the first 5 frames, solid for the last 5
+		target = self.picture('target.mp4', '100x80', '-pix_fmt', 'yuv444p')
+		self.picture('target.mp4.alpha.mp4', '100x80', '-vf', "geq=lum='if(lt(N,5),40,255)'", '-frames:v', '10', '-pix_fmt', 'gray', source = 'color=c=gray:r=20')
+		video = self.picture('work/output.mp4', '100x80', '-frames:v', '4', '-pix_fmt', 'yuv420p', source = 'testsrc2=r=20')
+		output = os.path.join(self.folder, 'result.webp')
+		for args, solid in [ ([ '--media-start', '6', '--media-end', '10' ], True), ([ '--media-end', '4' ], False) ]:
+			self.assertEqual(gif_run.video_to_animation(self.ffmpeg, video, output, target, gif_run.trim_filter([ 'run' ] + args)), 0)
+			with Image.open(output) as image:
+				self.assertEqual(image.n_frames, 4)
+				for index in range(4):
+					image.seek(index)
+					self.assertEqual(image.convert('RGBA').getchannel('A').getextrema()[0] > 200, solid, (args, index))
+
+	def test_an_animation_keeps_its_length(self) -> None:
+		for durations, frames in [ ([ 33, 33, 34 ] * 5, 15), ([ 10 ] * 40, 40), ([ 100, 40, 60 ], 10), ([ 25, 90, 35, 47 ], None) ]:
+			rate, counts = frame_timing(durations)
+			top, bottom = rate.split('/')
+			self.assertLessEqual(abs(sum(counts) * 1000 * int(bottom) / int(top) - sum(durations)), 10, durations)
+			if frames:
+				self.assertEqual(sum(counts), frames)
+		path = os.path.join(self.folder, 'fast.webp')
+		pictures = [ Image.new('RGB', (64, 48), (index * 8, 0, 0)) for index in range(30) ]
+		pictures[0].save(path, save_all = True, append_images = pictures[1:], duration = [ 33, 33, 34 ] * 10, lossless = True)
+		video = os.path.join(self.folder, 'fast.mp4')
+		self.assertTrue(animation_to_video(path, video))
+		reader = VideoReader(video)
+		self.addCleanup(reader.release)
+		self.assertEqual((reader.frame_count, round(reader.fps)), (30, 30))
+
 
 class InstallCommandsTest(unittest.TestCase):
 	def commands(self, pip : bool, uv : str) -> list:
@@ -1275,3 +1306,104 @@ class CrashLogTest(unittest.TestCase):
 		self.assertIn('ZeroDivisionError', log)
 		self.assertIn('ValueError: on the main thread', log)
 		self.assertIn('most recent call first', log)
+
+
+class EmptyPictureTest(unittest.TestCase):
+	def test_an_empty_file_is_no_picture(self) -> None:
+		with tempfile.TemporaryDirectory() as folder:
+			path = os.path.join(folder, 'empty.jpg')
+			pathlib.Path(path).touch()
+			self.assertIsNone(read_image(path))
+			self.assertIsNone(read_frame(path))
+
+
+class FaceFusionChangeTest(unittest.TestCase):
+	def setUp(self) -> None:
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		self.root = folder.name
+		self.module = pathlib.Path(self.root, 'facefusion', 'processors', 'modules', 'face_swapper', 'core.py')
+		self.module.parent.mkdir(parents = True)
+		self.module.write_text('one')
+		pathlib.Path(self.root, '.git', 'refs', 'heads').mkdir(parents = True)
+		pathlib.Path(self.root, '.git', 'HEAD').write_text('ref: refs/heads/v4\n')
+
+	def commit(self, commit : str) -> None:
+		pathlib.Path(self.root, '.git', 'refs', 'heads', 'v4').write_text(commit + '\n')
+
+	def test_a_changed_processor_makes_the_options_stale(self) -> None:
+		schema = Schema({ 'facefusion_root': self.root, 'scope_models': {}, 'facefusion_stamp': facefusion_stamp(self.root) })
+		self.assertFalse(schema_is_stale(schema, self.root))
+		self.module.write_text('two, older than the options')
+		os.utime(self.module, (1, 1))
+		self.assertTrue(schema_is_stale(schema, self.root))
+		schema.data['facefusion_stamp'] = facefusion_stamp(self.root)
+		self.module.with_name('locals.py').touch()
+		self.assertTrue(schema_is_stale(schema, self.root))
+
+	def test_commit(self) -> None:
+		self.assertEqual(read_facefusion_commit(self.root), '')
+		pathlib.Path(self.root, '.git', 'packed-refs').write_text('# pack-refs\nbbb refs/heads/other\naaa refs/heads/v4\n')
+		self.assertEqual(read_facefusion_commit(self.root), 'aaa')
+		self.commit('ccc')
+		self.assertEqual(read_facefusion_commit(self.root), 'ccc')
+		self.assertEqual(read_facefusion_commit(os.path.join(self.root, 'none')), '')
+
+	def test_results_kept_until_the_commit_changes(self) -> None:
+		store = {}
+		session = SimpleNamespace(commit = '', facefusion_root = self.root, config = SimpleNamespace(get = store.get, set = store.__setitem__))
+		seen = []
+		for commit in [ 'aaa', 'aaa', 'bbb', 'aaa' ]:
+			self.commit(commit)
+			session.commit_read = float('-inf')
+			seen.append(Session.facefusion_change(session))
+		self.assertEqual(seen, [ '', '', 'bbb', '' ])
+
+
+class PreviewWorkerRetryTest(unittest.TestCase):
+	def test_it_gets_another_try(self) -> None:
+		worker = PreviewWorker()
+		worker.key = ('python', 'root')
+		worker.count_failure()
+		self.assertTrue(worker.is_usable('python', 'root'))
+		worker.count_failure()
+		self.assertFalse(worker.is_usable('python', 'root'))
+		worker.failed_at -= WORKER_RETRY_SECONDS + 1
+		self.assertTrue(worker.is_usable('python', 'root'))
+		# and waits again when that one fails too
+		worker.count_failure()
+		self.assertFalse(worker.is_usable('python', 'root'))
+		self.assertTrue(worker.is_usable('python', 'another root'))
+
+
+class GifWaitTest(unittest.TestCase):
+	def test_another_target_is_not_started(self) -> None:
+		waiting = {}
+		started = []
+		session = SimpleNamespace(gif_waiting = waiting, gif_failed = set(), facefusion_video_ready = lambda path: False, notify = mock.Mock(), background = mock.Mock())
+		session.prepare_facefusion_video = lambda *args: Session.prepare_facefusion_video(session, *args)
+		page = SimpleNamespace(session = session, target_path = 'a.gif')
+		start = lambda: started.append(page.target_path)
+		StudioPage.prepare_target(page, start)
+		StudioPage.prepare_target(page, start)
+		page.target_path = 'b.mp4'
+		Session.on_gif_video(session, 'a.gif', 'a.mp4')
+		self.assertEqual(started, [])
+		page.target_path = 'a.gif'
+		StudioPage.prepare_target(page, start)
+		StudioPage.prepare_target(page, start)
+		Session.on_gif_video(session, 'a.gif', 'a.mp4')
+		self.assertEqual(started, [ 'a.gif' ])
+
+
+class ClearResultsTest(unittest.TestCase):
+	def test_it_asks_first(self) -> None:
+		for answer, left in [ (False, 2), (True, 0) ]:
+			store = { 'benchmark_history': [ {}, {} ] }
+			page = mock.MagicMock()
+			page.session.config = SimpleNamespace(get = store.get, set = store.__setitem__)
+			with mock.patch('ffstudio.pages.benchmark.MessageBox') as box:
+				box.return_value.exec.return_value = answer
+				BenchmarkPage.clear_history(page)
+			self.assertIn('(2) benchmark results', box.call_args.args[1])
+			self.assertEqual(len(store['benchmark_history']), left)

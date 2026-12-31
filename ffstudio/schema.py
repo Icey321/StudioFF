@@ -3,6 +3,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from ffstudio.config import SCHEMA_FILE
+from ffstudio.environment import facefusion_stamp
 
 GROUP_TITLES : Dict[str, str] =\
 {
@@ -276,9 +277,5 @@ def schema_is_stale(schema : Optional[Schema], facefusion_root : str) -> bool:
 		return True
 	if 'scope_models' not in schema.data:
 		return True
-	try:
-		schema_time = os.path.getmtime(SCHEMA_FILE)
-		watched = [ os.path.join(facefusion_root, 'facefusion', 'program.py'), os.path.join(facefusion_root, 'facefusion.ini'), os.path.join(facefusion_root, 'facefusion', 'choices.py') ]
-		return any(os.path.getmtime(path) > schema_time for path in watched if os.path.exists(path))
-	except OSError:
-		return True
+	# the options come from all over facefusion's code, each processor has its own
+	return schema.data.get('facefusion_stamp') != facefusion_stamp(facefusion_root)
