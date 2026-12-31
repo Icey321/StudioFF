@@ -1,7 +1,7 @@
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath
 
 from ffstudio import APP_VERSION_TEXT
 from ffstudio.platforms import UI_FONT
@@ -31,15 +31,10 @@ FPS_BAR = (0.14, 0.32)
 RESOLUTIONS = [ '240p', '360p', '540p', '720p', '1080p', '1440p', '2160p' ]
 # a video plays in real time at 30 frames per second
 REAL_TIME_FPS = 30.0
-CHART_TOP = 22
-CHART_BAR = 28
-CHART_GAP = 10
-CHART_LABEL = 64
-CHART_VALUE = 130
 CHART_COLORS =\
 {
-	'dark': { 'text': '#eceef2', 'muted': '#9aa1ad', 'track': '#ffffff10', 'bar': ('#2f7dd6', '#4cc2ff'), 'ghost': '#ffffff1c', 'ghost_line': '#ffffff70', 'real_time': '#ffb84c', 'up': '#3ddc84', 'down': '#ff6b6b' },
-	'light': { 'text': '#1b1b1b', 'muted': '#606060', 'track': '#0000000a', 'bar': ('#0067c0', '#3a9be0'), 'ghost': '#00000012', 'ghost_line': '#00000066', 'real_time': '#c47a00', 'up': '#0f7b0f', 'down': '#c42b1c' }
+	'dark': { 'text': '#ffffff', 'muted': '#a0a0a0', 'track': '#ffffff14', 'bar': ('#2f7dd6', '#4cc2ff'), 'real_time': '#ffb84c', 'up': '#3ddc84', 'down': '#ff6b6b', 'card': '#ffffff0c', 'hover': '#ffffff16', 'picked': '#4cc2ff24', 'picked_line': '#4cc2ff', 'pill': '#24465a', 'pill_text': '#d8f1ff', 'pill_model': '#9fcfe6' },
+	'light': { 'text': '#1b1b1b', 'muted': '#606060', 'track': '#0000000f', 'bar': ('#0067c0', '#3a9be0'), 'real_time': '#a85f00', 'up': '#0f7b0f', 'down': '#c42b1c', 'card': '#00000009', 'hover': '#00000012', 'picked': '#0067c018', 'picked_line': '#0067c0', 'pill': '#d3e8f8', 'pill_text': '#003e73', 'pill_model': '#2b628f' }
 }
 
 
@@ -66,8 +61,10 @@ def format_processors(entry : Dict[str, Any]) -> str:
 
 
 def same_setup(entry : Dict[str, Any], other : Dict[str, Any]) -> bool:
-	"""two results ran the same processors with the same models, so their speeds compare"""
-	return list(entry.get('processors') or []) == list(other.get('processors') or []) and (entry.get('models') or {}) == (other.get('models') or {})
+	"""two results ran the same processors with the same models and settings, so their speeds compare
+
+	results from before v0.71 have no 'settings', they ran with whatever Studio was set to"""
+	return entry.get('settings') == other.get('settings') and list(entry.get('processors') or []) == list(other.get('processors') or []) and (entry.get('models') or {}) == (other.get('models') or {})
 
 
 def run_key(entry : Dict[str, Any]) -> Any:
@@ -75,89 +72,19 @@ def run_key(entry : Dict[str, Any]) -> Any:
 
 
 def best_earlier(rows : List[Dict[str, Any]], history : List[Dict[str, Any]]) -> Dict[str, float]:
-	"""per resolution, the best fps another run with the same processors and models reached"""
+	"""per resolution, the best fps an earlier run with the same processors, models and settings reached, the history is newest first"""
 	best : Dict[str, float] = {}
 	if not rows:
 		return best
 	key = run_key(rows[0])
+	reached = False
 	for entry in history:
-		if run_key(entry) == key or not same_setup(entry, rows[0]):
-			continue
-		resolution = entry.get('resolution')
-		best[resolution] = max(best.get(resolution, 0.0), float(entry.get('fps') or 0))
+		if run_key(entry) == key:
+			reached = True
+		elif reached and same_setup(entry, rows[0]):
+			resolution = entry.get('resolution')
+			best[resolution] = max(best.get(resolution, 0.0), float(entry.get('fps') or 0))
 	return best
-
-
-def chart_height(row_count : int) -> float:
-	return CHART_TOP + row_count * (CHART_BAR + CHART_GAP) - CHART_GAP
-
-
-def draw_chart(painter : QPainter, left : float, top : float, width : float, rows : List[Dict[str, Any]], ghost : Dict[str, float], colors : Dict[str, Any]) -> None:
-	"""one bar per resolution, the dashed outline behind it is the result it is compared with, the line is real time"""
-	rows = sort_by_resolution(rows)
-	bars_left = left + CHART_LABEL
-	bars_width = max(40.0, width - CHART_LABEL - CHART_VALUE)
-	scale = max([ float(row.get('fps') or 0) for row in rows ] + list(ghost.values()) + [ REAL_TIME_FPS ]) * 1.04
-	painter.save()
-	painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-	y = top + CHART_TOP
-	for row in rows:
-		fps = float(row.get('fps') or 0)
-		resolution = row.get('resolution') or ''
-		painter.setPen(color(colors.get('text')))
-		painter.setFont(make_font(10.5, True))
-		painter.drawText(QRectF(left, y, CHART_LABEL, CHART_BAR), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), resolution)
-		fill_rounded(painter, QRectF(bars_left, y, bars_width, CHART_BAR), color(colors.get('track')), 5)
-		earlier = ghost.get(resolution)
-		if earlier:
-			ghost_rect = QRectF(bars_left, y, max(6.0, bars_width * earlier / scale), CHART_BAR)
-			fill_rounded(painter, ghost_rect, color(colors.get('ghost')), 5)
-			pen = QPen(color(colors.get('ghost_line')), 1.2, Qt.PenStyle.DashLine)
-			painter.setPen(pen)
-			painter.setBrush(Qt.BrushStyle.NoBrush)
-			painter.drawRoundedRect(ghost_rect.adjusted(0.6, 0.6, -0.6, -0.6), 5, 5)
-		bar_rect = QRectF(bars_left, y + 3, max(6.0, bars_width * fps / scale), CHART_BAR - 6)
-		gradient = QLinearGradient(bar_rect.topLeft(), bar_rect.topRight())
-		gradient.setColorAt(0, color(colors.get('bar')[0]))
-		gradient.setColorAt(1, color(colors.get('bar')[1]))
-		path = QPainterPath()
-		path.addRoundedRect(bar_rect, 4, 4)
-		painter.fillPath(path, gradient)
-		value_left = bars_left + max(bar_rect.width(), bars_width * (earlier or 0) / scale) + 8
-		value_text = '%.1f' % fps
-		change_text = ''
-		if earlier:
-			change = (fps - earlier) / earlier * 100
-			change_text = '%+.0f%%' % change if abs(change) >= 0.5 else '±0%'
-		# the value and its change start past the real time line when they would cross it
-		line_x = bars_left + bars_width * REAL_TIME_FPS / scale
-		label_width = QFontMetricsF(make_font(10.5, True)).horizontalAdvance(value_text) + (6 + QFontMetricsF(make_font(9, True)).horizontalAdvance(change_text) if change_text else 0)
-		if value_left - 4 < line_x < value_left + label_width + 4:
-			value_left = line_x + 8
-		painter.setFont(make_font(10.5, True))
-		painter.setPen(color(colors.get('text')))
-		painter.drawText(QRectF(value_left, y, 80, CHART_BAR), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), value_text)
-		if change_text:
-			change_color = colors.get('up') if change >= 1 else colors.get('down') if change <= -1 else colors.get('muted')
-			painter.setFont(make_font(9, True))
-			painter.setPen(color(change_color))
-			value_width = QFontMetricsF(make_font(10.5, True)).horizontalAdvance(value_text)
-			painter.drawText(QRectF(value_left + value_width + 6, y, 80, CHART_BAR), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), change_text)
-		y += CHART_BAR + CHART_GAP
-	# real time line over all bars, its label above the first
-	x = bars_left + bars_width * REAL_TIME_FPS / scale
-	painter.setPen(QPen(color(colors.get('real_time')), 1.6, Qt.PenStyle.DashLine))
-	painter.drawLine(QPointF(x, top + CHART_TOP - 4), QPointF(x, y - CHART_GAP + 4))
-	painter.setFont(make_font(8.5, True))
-	painter.setPen(color(colors.get('real_time')))
-	painter.drawText(QRectF(x - 120, top, 240, CHART_TOP - 6), int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom), '30 fps = real time')
-	painter.restore()
-
-
-def fill_rounded(painter : QPainter, rect : QRectF, color : QColor, radius : float) -> None:
-	path = QPainterPath()
-	path.addRoundedRect(rect, radius, radius)
-	painter.fillPath(path, color)
 
 
 class ReportPainter:

@@ -143,7 +143,8 @@ def section_card(title : str, description : str, parent : QWidget) -> Tuple[QWid
 	layout = QVBoxLayout(card)
 	layout.setContentsMargins(20, 16, 20, 18)
 	layout.setSpacing(10)
-	layout.addWidget(StrongBodyLabel(title, card))
+	if title:
+		layout.addWidget(StrongBodyLabel(title, card))
 	if description:
 		caption = CaptionLabel(description, card)
 		caption.setWordWrap(True)

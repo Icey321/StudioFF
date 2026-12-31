@@ -1,7 +1,7 @@
-"""the benchmark page's live panel (speed dial, a tile per resolution, swapped frames) and its results chart"""
+"""the benchmark page's live panel (speed dial, a tile per resolution, swapped frames)"""
 import math
 import os
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 import cv2
 from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, QThread, Qt, Signal
@@ -9,14 +9,11 @@ from PySide6.QtGui import QColor, QFontMetricsF, QImage, QPainter, QPainterPath,
 from PySide6.QtWidgets import QSizePolicy, QWidget
 from qfluentwidgets import isDarkTheme, themeColor
 
-from ffstudio.benchmark_report import CHART_COLORS, REAL_TIME_FPS, chart_height, color, draw_chart, make_font
+from ffstudio.benchmark_report import REAL_TIME_FPS, color, make_font
+from ffstudio.benchmark_results import colors
 
 GRAB_COUNT = 12
 GRAB_WIDTH = 640
-
-
-def colors() -> Dict[str, Any]:
-	return CHART_COLORS.get('dark' if isDarkTheme() else 'light')
 
 
 def rounded_clip(painter : QPainter, rect : QRectF, radius : float) -> None:
@@ -221,31 +218,6 @@ class FrameView(QWidget):
 			painter.setPen(QPen(themeColor() if self.badge == '● SWAPPED' else color('#ffffff22' if dark else '#00000022'), 1.5))
 			painter.setBrush(Qt.BrushStyle.NoBrush)
 			painter.drawRoundedRect(rect, 8, 8)
-
-
-class ResultsChart(QWidget):
-	"""the bar chart of one run"""
-
-	def __init__(self, parent : Optional[QWidget] = None) -> None:
-		super().__init__(parent)
-		self.rows : List[Dict[str, Any]] = []
-		self.ghost : Dict[str, float] = {}
-		self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-		self.setMinimumWidth(360)
-		self.setFixedHeight(0)
-
-	def set_run(self, rows : List[Dict[str, Any]], ghost : Dict[str, float]) -> None:
-		self.rows = rows
-		self.ghost = ghost
-		self.setFixedHeight(int(chart_height(len(rows)) + 4) if rows else 0)
-		self.update()
-
-	def paintEvent(self, event) -> None:
-		if not self.rows:
-			return
-		painter = QPainter(self)
-		palette = dict(colors())
-		draw_chart(painter, 0, 0, self.width(), self.rows, self.ghost, palette)
 
 
 def to_image(frame) -> QImage:

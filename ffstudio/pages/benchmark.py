@@ -6,39 +6,30 @@ import time
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QStandardPaths, QTimer, Qt
-from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
-from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QTableWidgetItem, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CaptionLabel, CheckBox, ComboBox, FlowLayout, FluentIcon, MessageBox, PrimaryPushButton, ProgressBar, PushButton, SingleDirectionScrollArea, StrongBodyLabel, SubtitleLabel, TableWidget
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
+from qfluentwidgets import BodyLabel, CaptionLabel, CheckBox, ComboBox, FlowLayout, FluentIcon, MessageBox, PrimaryPushButton, ProgressBar, PushButton, SingleDirectionScrollArea, StrongBodyLabel, SubtitleLabel
 
-from ffstudio.benchmark_report import RESOLUTIONS, best_earlier, format_processors, render_report, run_key, sort_by_resolution
-from ffstudio.benchmark_widgets import FrameGrabber, FrameView, ResolutionTile, ResultsChart, SpeedDial, read_still, video_frame_total
+from ffstudio.benchmark_report import RESOLUTIONS, best_earlier, format_processors, make_font, render_report
+from ffstudio.benchmark_results import OLD_SETTINGS_NOTE, RunHistory, RunTiles, format_when
+from ffstudio.benchmark_widgets import FrameGrabber, FrameView, ResolutionTile, SpeedDial, read_still, video_frame_total
 from ffstudio.hardware import HardwareProbe
 from ffstudio.media import format_length
 from ffstudio.pages.setup import form_row, section_card
-from ffstudio.session import Session
+from ffstudio.schema import Schema
+from ffstudio.session import Session, load_values
 from ffstudio.widgets import NumberBox, guard_wheel
 
 MODES = { 'warm': 'Warm — models are loaded before timing starts', 'cold': 'Cold — caches are cleared before every cycle' }
 DEFAULTS : Dict[str, Any] = { 'processors': [ 'face_swapper' ], 'resolutions': [ '240p', '540p', '1080p' ], 'mode': 'warm', 'cycles': 3, 'provider': None, 'threads': None, 'swapper_model': None }
+# processors that say little about speed, or need settings of their own to do anything
+LEFT_OUT_PROCESSORS = [ 'age_modifier', 'face_debugger', 'face_editor', 'frame_colorizer', 'lip_syncer' ]
 # facefusion prints its result table as │ target_path │ cycle_count │ average_run │ fastest_run │ slowest_run │ relative_fps │
 ROW_PATTERN = re.compile(r'│\s*(?P<target>\S*target-(?P<resolution>\d+p)\.\w+)\s*│\s*(?P<cycles>\d+)\s*│\s*(?P<average>[\d.]+)\s*│\s*(?P<fastest>[\d.]+)\s*│\s*(?P<slowest>[\d.]+)\s*│\s*(?P<fps>[\d.]+)\s*│')
 RATE_PATTERN = re.compile(r'([\d.]+)\s*frame/s')
-COLUMNS = [ 'When', 'Resolution', 'FPS', 'Average (sec)', 'Fastest (sec)', 'Slowest (sec)', 'Processors', 'Provider', 'Threads', 'Mode', 'Cycles' ]
-NUMBER_COLUMNS = [ 'FPS', 'Average (sec)', 'Fastest (sec)', 'Slowest (sec)', 'Threads', 'Cycles' ]
-COLUMN_TIPS =\
-{
-	'FPS': 'Frames processed per second over all timed cycles. Higher is faster.',
-	'Average (sec)': 'Average time in seconds for one complete run of the example video: reading frames, the processors and writing the video.',
-	'Fastest (sec)': 'Quickest single cycle, in seconds.',
-	'Slowest (sec)': 'Slowest single cycle, in seconds.',
-	'Threads': 'Execution thread count, how many frames are processed in parallel.',
-	'Cycles': 'Timed runs per resolution.'
-}
 # where each stage of one run sits within that run on the overall progress bar
 STAGE_SPAN = { 'Checking content': (0.0, 0.03), 'Extracting frames': (0.03, 0.06), 'Processing frames': (0.06, 0.92), 'Merging video': (0.92, 0.97), 'Adding audio': (0.97, 1.0) }
 HISTORY_LIMIT = 200
-# results the table shows before it scrolls
-TABLE_ROWS = 10
 SWAPPED_COLOR = '#2fa86b'
 ORIGINAL_COLOR = '#5f6670'
 
@@ -47,6 +38,28 @@ def output_path(resolution : str) -> str:
 	"""where facefusion's benchmark writes the video of one resolution, it leaves it there"""
 	target_path = '.assets/examples/target-%s.mp4' % resolution
 	return os.path.join(tempfile.gettempdir(), hashlib.sha1(target_path.encode()).hexdigest() + '.mp4')
+
+
+def benchmark_values(schema : Schema, settings : Dict[str, Any]) -> Dict[str, Any]:
+	"""facefusion's own defaults with the Test card's choices on top, Studio's options never count, so results stay comparable"""
+	values = load_values(schema, {})
+	values['processors'] = list(settings.get('processors') or [])
+	if 'face_swapper' in values.get('processors') and settings.get('swapper_model'):
+		values['face_swapper_model'] = settings.get('swapper_model')
+		# options whose choices follow the model (pixel boost) take the picked model's default
+		for dest in schema.dependencies:
+			resolved = schema.resolve(dest, values)
+			choices = resolved.get('choices')
+			if choices and values.get(dest) not in choices:
+				values[dest] = resolved.get('default') if resolved.get('default') in choices else choices[0]
+	if settings.get('provider'):
+		values['execution_providers'] = [ settings.get('provider') ]
+	if 'execution_thread_count' in schema.options and settings.get('threads'):
+		values['execution_thread_count'] = settings.get('threads')
+	# the progress steps are read from facefusion's info messages
+	if values.get('log_level') in ('error', 'warn'):
+		values['log_level'] = 'info'
+	return values
 
 
 class BenchmarkPage(QWidget):
@@ -117,14 +130,14 @@ class BenchmarkPage(QWidget):
 		layout.addWidget(hardware_card)
 
 		# settings
-		card, form = section_card('Test', 'Runs FaceFusion\'s own benchmark on its example videos and times the whole run, including reading frames, the processors and writing the video. Models and face settings come from Studio, except the face swapper model you pick here. The first run downloads all example videos (240p to 2160p) into the FaceFusion folder.', content)
+		card, form = section_card('Test', 'Runs FaceFusion\'s own benchmark on its example videos and times the whole run, including reading frames, the processors and writing the video. Everything not listed here uses FaceFusion\'s default settings, never Studio\'s, so results stay comparable over time. The first run downloads all example videos (240p to 2160p) into the FaceFusion folder.', content)
 		self.processor_widget = QWidget(card)
 		self.processor_flow = FlowLayout(self.processor_widget, needAni = False)
 		self.processor_flow.setContentsMargins(0, 0, 0, 0)
 		self.processor_flow.setHorizontalSpacing(16)
 		self.processor_flow.setVerticalSpacing(6)
 		self.processor_boxes : Dict[str, CheckBox] = {}
-		self.selected_processors = list(stored.get('processors') or [])
+		self.selected_processors = [ name for name in stored.get('processors') or [] if name not in LEFT_OUT_PROCESSORS ] or list(DEFAULTS.get('processors'))
 		form.addLayout(form_row('Processors', [ self.processor_widget ], card))
 
 		self.model_row = QWidget(card)
@@ -166,7 +179,7 @@ class BenchmarkPage(QWidget):
 		self.cycle_spin.setFixedWidth(96)
 		self.cycle_spin.valueChanged.connect(self.save_settings)
 		guard_wheel(self.cycle_spin)
-		form.addLayout(form_row('Cycles', [ self.cycle_spin, self.hint('timed runs per resolution, the table shows their average', card) ], card))
+		form.addLayout(form_row('Cycles', [ self.cycle_spin, self.hint('timed runs per resolution, the results show their average', card) ], card))
 
 		self.thread_spin = NumberBox(card)
 		self.thread_spin.setRange(1, 32)
@@ -241,65 +254,53 @@ class BenchmarkPage(QWidget):
 		layout.addWidget(self.live_card)
 
 		# results
-		results_card, results_layout = section_card('Results', 'Higher FPS is faster. Times are in seconds. Results are kept, so you can compare providers, models and settings: select rows of two runs to compare them in the chart. Select rows to export only those.', content)
+		results_card, results_layout = section_card('', '', content)
 		header = QHBoxLayout()
-		self.summary_label = BodyLabel('', results_card)
-		header.addWidget(self.summary_label, 1)
+		header.setSpacing(8)
+		header.addWidget(StrongBodyLabel('Results', results_card))
+		header.addStretch(1)
 		self.export_button = PushButton(FluentIcon.SHARE, 'Export Results', results_card)
-		self.export_button.setToolTip('Save the selected rows, or the latest run, as a JPG image for posting')
+		self.export_button.setToolTip('Save the selected runs as a JPG image for posting')
 		self.export_button.clicked.connect(self.export_results)
 		header.addWidget(self.export_button)
 		self.delete_button = PushButton(FluentIcon.REMOVE, 'Delete Selected', results_card)
-		self.delete_button.setToolTip('Delete the selected rows from the results, after asking (the Delete key does the same)')
-		self.delete_button.setEnabled(False)
+		self.delete_button.setToolTip('Delete the selected runs, after asking (the Delete key does the same)')
 		self.delete_button.clicked.connect(self.delete_selected)
 		header.addWidget(self.delete_button)
-		clear_button = PushButton(FluentIcon.DELETE, 'Clear Results', results_card)
-		clear_button.clicked.connect(self.clear_history)
-		header.addWidget(clear_button)
+		self.clear_button = PushButton(FluentIcon.DELETE, 'Clear Results', results_card)
+		self.clear_button.clicked.connect(self.clear_history)
+		header.addWidget(self.clear_button)
 		results_layout.addLayout(header)
-		self.chart_title = StrongBodyLabel('', results_card)
-		self.chart_title.setWordWrap(True)
-		results_layout.addWidget(self.chart_title)
-		self.chart_note = self.hint('', results_card)
-		self.chart_note.setWordWrap(True)
-		results_layout.addWidget(self.chart_note)
-		self.chart = ResultsChart(results_card)
-		results_layout.addWidget(self.chart)
-		results_layout.addSpacing(6)
-		self.table = TableWidget(results_card)
-		self.table.setColumnCount(len(COLUMNS))
-		for column, title in enumerate(COLUMNS):
-			item = QTableWidgetItem(title)
-			if title in COLUMN_TIPS:
-				item.setToolTip(COLUMN_TIPS.get(title))
-			self.table.setHorizontalHeaderItem(column, item)
-		self.table.verticalHeader().hide()
-		self.table.setBorderVisible(True)
-		self.table.setBorderRadius(6)
-		self.table.setEditTriggers(TableWidget.EditTrigger.NoEditTriggers)
-		self.table.setSelectionBehavior(TableWidget.SelectionBehavior.SelectRows)
-		self.table.setSelectionMode(TableWidget.SelectionMode.ExtendedSelection)
-		self.table.horizontalHeader().setStretchLastSection(False)
-		self.fit_table_rows()
-		self.table.itemSelectionChanged.connect(self.refresh_chart)
-		self.table.itemSelectionChanged.connect(lambda: self.delete_button.setEnabled(bool(self.table.selectionModel().selectedRows())))
-		delete_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self.table)
-		delete_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-		delete_shortcut.activated.connect(self.delete_selected)
-		results_layout.addWidget(self.table, 1)
-		layout.addWidget(results_card, 1)
+		self.run_caption = self.hint('', results_card)
+		self.run_caption.setFont(make_font(8.5, True))
+		results_layout.addWidget(self.run_caption)
+		self.run_tiles = RunTiles(results_card)
+		results_layout.addWidget(self.run_tiles)
+		self.run_note = self.hint('', results_card)
+		self.run_note.setWordWrap(True)
+		results_layout.addWidget(self.run_note)
+		results_layout.addSpacing(10)
+		self.history_scroll = SingleDirectionScrollArea(results_card, Qt.Orientation.Vertical)
+		self.history_scroll.setWidgetResizable(True)
+		self.history_scroll.enableTransparentBackground()
+		self.run_history = RunHistory()
+		self.run_history.selection_changed.connect(self.refresh_run)
+		self.run_history.delete_pressed.connect(self.delete_selected)
+		self.history_scroll.setWidget(self.run_history)
+		results_layout.addWidget(self.history_scroll)
+		self.history_hint = self.hint('Click a run to show it at the top. Hold Ctrl and click a second run to compare the two.', results_card)
+		results_layout.addWidget(self.history_hint)
+		layout.addWidget(results_card)
+		layout.addStretch(1)
 
 		session.schema_changed.connect(self.refresh_choices)
 		session.processors_shown_changed.connect(self.refresh_choices)
-		session.value_changed.connect(self.refresh_thread_hint)
-		session.value_changed.connect(self.refresh_model_hint)
 		session.busy_changed.connect(lambda busy, _: self.start_button.setEnabled(not busy))
 		session.runner.progress.connect(self.on_progress)
 		session.runner.log.connect(self.on_log)
 		session.runner.finished.connect(self.on_finished)
 		self.refresh_choices()
-		self.refresh_table()
+		self.refresh_history()
 
 	def hint(self, text : str, parent : QWidget) -> CaptionLabel:
 		label = CaptionLabel(text, parent)
@@ -319,41 +320,38 @@ class BenchmarkPage(QWidget):
 		for name, label in self.hardware_labels.items():
 			label.setText(self.hardware.get(name))
 
-	def studio_threads(self) -> int:
-		option = self.session.schema.options.get('execution_thread_count') if self.session.schema else None
-		return int(self.session.values.get('execution_thread_count') or (option or {}).get('default') or 8)
+	def default_value(self, dest : str) -> Any:
+		"""facefusion's own default of an option, the first one of a list"""
+		option = (self.session.schema.options.get(dest) if self.session.schema else None) or {}
+		value = option.get('default')
+		return (value or [ None ])[0] if isinstance(value, list) else value
 
-	def studio_model(self) -> str:
-		option = self.session.schema.options.get('face_swapper_model') if self.session.schema else None
-		return str(self.session.values.get('face_swapper_model') or (option or {}).get('default') or '')
-
-	def refresh_thread_hint(self, *_ : Any) -> None:
-		self.thread_hint.setText('frames processed in parallel, Studio uses %d' % self.studio_threads())
-
-	def refresh_model_hint(self, *_ : Any) -> None:
+	def refresh_model_hint(self) -> None:
 		box = self.processor_boxes.get('face_swapper')
 		used = bool(box and box.isChecked())
 		self.model_combo.setEnabled(used)
-		self.model_hint.setText(('Studio uses %s' % self.studio_model()) if used else 'only used when face swapper is checked')
+		self.model_hint.setText(('FaceFusion\'s default is %s' % self.default_value('face_swapper_model')) if used else 'only used when face swapper is checked')
 
 	def refresh_choices(self) -> None:
 		schema = self.session.schema
 		self.processor_flow.takeAllWidgets()
 		self.processor_boxes = {}
 		for processor in self.session.shown_processors():
+			if processor in LEFT_OUT_PROCESSORS:
+				continue
 			box = CheckBox(processor.replace('_', ' '), self.processor_widget)
 			box.setChecked(processor in self.selected_processors)
 			box.stateChanged.connect(self.save_settings)
 			self.processor_flow.addWidget(box)
 			self.processor_boxes[processor] = box
 
-		# the face swapper model, picked here so models can be compared without changing Studio
+		# the face swapper model, picked here so models can be compared
 		model_choices = list(((schema.options.get('face_swapper_model') if schema else None) or {}).get('choices') or [])
 		self.model_combo.blockSignals(True)
 		self.model_combo.clear()
 		for model in model_choices:
 			self.model_combo.addItem(model, userData = model)
-		current = self.stored_model if self.stored_model in model_choices else self.studio_model()
+		current = self.stored_model if self.stored_model in model_choices else self.default_value('face_swapper_model')
 		self.model_combo.setCurrentIndex(model_choices.index(current) if current in model_choices else 0)
 		self.model_combo.blockSignals(False)
 		self.model_row.setVisible(bool(model_choices) and 'face_swapper' in self.processor_boxes)
@@ -364,16 +362,17 @@ class BenchmarkPage(QWidget):
 		providers = list((schema.options.get('execution_providers', {}).get('choices') if schema else None) or [ 'cpu' ])
 		for provider in providers:
 			self.provider_combo.addItem(provider, userData = provider)
-		current = self.stored_provider or (list(self.session.values.get('execution_providers') or []) or [ None ])[0]
+		current = self.stored_provider or self.default_value('execution_providers')
 		self.provider_combo.setCurrentIndex(providers.index(current) if current in providers else 0)
 		self.provider_combo.blockSignals(False)
 
 		thread_range = ((schema.options.get('execution_thread_count') if schema else None) or {}).get('range') or {}
 		self.thread_spin.blockSignals(True)
 		self.thread_spin.setRange(int(thread_range.get('min') or 1), int(thread_range.get('max') or 32))
-		self.thread_spin.setValue(int(self.stored_threads or self.studio_threads()))
+		default_threads = int(self.default_value('execution_thread_count') or 8)
+		self.thread_spin.setValue(int(self.stored_threads or default_threads))
 		self.thread_spin.blockSignals(False)
-		self.refresh_thread_hint()
+		self.thread_hint.setText('frames processed in parallel, FaceFusion\'s default is %d' % default_threads)
 
 	def settings(self) -> Dict[str, Any]:
 		return\
@@ -407,29 +406,9 @@ class BenchmarkPage(QWidget):
 		if not settings.get('processors') or not settings.get('resolutions'):
 			self.session.notify.emit('warning', 'Nothing to test', 'Pick at least one processor and one resolution.')
 			return
-		values = dict(self.session.values)
-		# studio's trim and reference frame belong to its own target, not to the example videos
-		values.update({ 'processors': settings.get('processors'), 'media_start': None, 'media_end': None, 'reference_frame_index': 0 })
-		if 'face_swapper' in settings.get('processors') and settings.get('swapper_model'):
-			values['face_swapper_model'] = settings.get('swapper_model')
-			# options whose choices follow the model (pixel boost) fall back to the model's default when studio's value does not fit
-			for dest in schema.dependencies:
-				resolved = schema.resolve(dest, values)
-				choices = resolved.get('choices')
-				if choices and values.get(dest) not in choices:
-					values[dest] = resolved.get('default') if resolved.get('default') in choices else choices[0]
-		if settings.get('provider'):
-			values['execution_providers'] = [ settings.get('provider') ]
-		if 'execution_thread_count' in schema.options:
-			values['execution_thread_count'] = settings.get('threads')
-		# the progress steps are read from facefusion's info messages
-		if values.get('log_level') in ('error', 'warn'):
-			values['log_level'] = 'info'
+		values = benchmark_values(schema, settings)
 		args = [ 'benchmark', '--benchmark-mode', settings.get('mode'), '--benchmark-resolutions' ] + settings.get('resolutions') + [ '--benchmark-cycle-count', str(settings.get('cycles')) ]
 		args += self.session.option_args(values, [ group for group in schema.group_names() if group != 'paths' ])
-		temp_option = schema.options.get('temp_path')
-		if temp_option and values.get('temp_path'):
-			args += [ temp_option.get('flag'), values.get('temp_path') ]
 		self.run_settings = dict(settings)
 		self.run_settings['models'] = { processor: values.get(processor + '_model') for processor in settings.get('processors') if values.get(processor + '_model') }
 		self.rows = []
@@ -653,7 +632,7 @@ class BenchmarkPage(QWidget):
 		if exit_code == 0 and self.rows:
 			self.progress.setValue(1000)
 			self.status_label.setText('Finished: %d runs in %s' % (self.run_total, format_length(elapsed)))
-			self.detail_label.setText('The chart and table below show the results.')
+			self.detail_label.setText('The results are below.')
 			for row in self.rows:
 				tile = self.tiles.get(row.get('resolution'))
 				if tile:
@@ -703,6 +682,7 @@ class BenchmarkPage(QWidget):
 				'slowest': float(row.get('slowest')),
 				'processors': self.run_settings.get('processors'),
 				'models': self.run_settings.get('models'),
+				'settings': 'default',
 				'provider': self.run_settings.get('provider') or '',
 				'threads': self.run_settings.get('threads'),
 				'mode': self.run_settings.get('mode'),
@@ -710,25 +690,25 @@ class BenchmarkPage(QWidget):
 			})
 		self.session.config.set('benchmark_history', (entries + history)[:HISTORY_LIMIT])
 		self.session.save()
-		self.refresh_table()
+		self.refresh_history()
 
 	def delete_selected(self) -> None:
-		"""removes the selected result rows after asking, the rest of their runs stay"""
-		history = list(self.session.config.get('benchmark_history') or [])
-		rows = [ row for row in sorted({ index.row() for index in self.table.selectionModel().selectedRows() }) if row < len(history) ]
-		if not rows:
+		"""removes the selected runs after asking"""
+		runs = self.run_history.selected_runs()
+		if not runs:
 			return
-		listing = '\n'.join('%s  ·  %s  ·  %.2f fps  ·  %s  ·  %s' % (history[row].get('when'), history[row].get('resolution'), float(history[row].get('fps') or 0), format_processors(history[row]), history[row].get('provider') or 'default') for row in rows[:8])
-		if len(rows) > 8:
-			listing += '\n… and (%d) more' % (len(rows) - 8)
-		box = MessageBox('Delete (%d) result%s?' % (len(rows), '' if len(rows) == 1 else 's'), listing + '\n\nThis cannot be undone.', self.window())
+		listing = '\n'.join('%s  ·  %s' % (format_when(rows[0].get('when')), format_processors(rows[0])) for rows in runs[:8])
+		if len(runs) > 8:
+			listing += '\n… and (%d) more' % (len(runs) - 8)
+		box = MessageBox('Delete (%d) Run%s?' % (len(runs), '' if len(runs) == 1 else 's'), listing + '\n\nThis cannot be undone.', self.window())
 		box.yesButton.setText('Delete')
 		box.cancelButton.setText('Cancel')
 		if not box.exec():
 			return
-		self.session.config.set('benchmark_history', [ entry for row, entry in enumerate(history) if row not in rows ])
+		removed = [ entry for rows in runs for entry in rows ]
+		self.session.config.set('benchmark_history', [ entry for entry in self.session.config.get('benchmark_history') or [] if entry not in removed ])
 		self.session.save()
-		self.refresh_table()
+		self.refresh_history()
 
 	def clear_history(self) -> None:
 		"""removes every result after asking"""
@@ -742,96 +722,53 @@ class BenchmarkPage(QWidget):
 			return
 		self.session.config.set('benchmark_history', [])
 		self.session.save()
-		self.refresh_table()
+		self.refresh_history()
 
-	def fit_table_rows(self) -> None:
-		"""tall enough for TABLE_ROWS results before the table scrolls"""
-		header = self.table.horizontalHeader()
-		header_height = max(header.height(), header.sizeHint().height())
-		frame = self.table.frameWidth() * 2
-		self.table.setMinimumHeight(header_height + self.table.verticalHeader().defaultSectionSize() * TABLE_ROWS + frame + 2)
+	def resizeEvent(self, event) -> None:
+		super().resizeEvent(event)
+		# rows get taller in a narrow window, after the layout has given the list its width
+		QTimer.singleShot(0, self.fit_history)
 
-	def refresh_table(self) -> None:
+	def fit_history(self) -> None:
+		"""room for HISTORY_ROWS runs before the history scrolls"""
+		self.history_scroll.setFixedHeight(self.run_history.shown_height())
+
+	def refresh_history(self) -> None:
 		history = self.session.config.get('benchmark_history') or []
-		self.table.blockSignals(True)
-		self.table.setRowCount(len(history))
-		for row, entry in enumerate(history):
-			cells =\
-			{
-				'When': entry.get('when'),
-				'Resolution': entry.get('resolution'),
-				'FPS': '%.2f' % entry.get('fps', 0),
-				'Average (sec)': '%.2f' % entry.get('average', 0),
-				'Fastest (sec)': '%.2f' % entry.get('fastest', 0),
-				'Slowest (sec)': '%.2f' % entry.get('slowest', 0),
-				'Processors': format_processors(entry),
-				'Provider': entry.get('provider'),
-				'Threads': entry.get('threads'),
-				'Mode': entry.get('mode'),
-				'Cycles': entry.get('cycles')
-			}
-			for column, title in enumerate(COLUMNS):
-				item = QTableWidgetItem(str(cells.get(title) or ''))
-				if title in NUMBER_COLUMNS:
-					item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-				self.table.setItem(row, column, item)
-		self.table.clearSelection()
-		self.table.blockSignals(False)
-		self.delete_button.setEnabled(False)
-		self.table.resizeColumnsToContents()
-		self.table.horizontalHeader().setSectionResizeMode(COLUMNS.index('Processors'), self.table.horizontalHeader().ResizeMode.Stretch)
-		self.summary_label.setText(('%d results · latest %s' % (len(history), history[0].get('when'))) if history else 'No results yet')
-		self.export_button.setEnabled(bool(history))
-		self.refresh_chart()
+		self.run_history.set_history(history)
+		self.history_scroll.verticalScrollBar().setValue(0)
+		self.fit_history()
+		for widget in [ self.export_button, self.delete_button, self.clear_button ]:
+			widget.setEnabled(bool(history))
+		for widget in [ self.run_tiles, self.run_note, self.history_scroll, self.history_hint ]:
+			widget.setVisible(bool(history))
+		self.refresh_run()
 
-	def selected_runs(self) -> List[List[Dict[str, Any]]]:
-		"""the runs the selected rows belong to, newest first, every row of each run"""
-		history = self.session.config.get('benchmark_history') or []
-		keys : List[Any] = []
-		for row in sorted({ index.row() for index in self.table.selectionModel().selectedRows() }):
-			if row < len(history) and run_key(history[row]) not in keys:
-				keys.append(run_key(history[row]))
-		return [ [ entry for entry in history if run_key(entry) == key ] for key in keys ]
-
-	def refresh_chart(self) -> None:
-		history = self.session.config.get('benchmark_history') or []
-		runs = self.selected_runs()
-		if not runs and history:
-			runs = [ [ entry for entry in history if run_key(entry) == run_key(history[0]) ] ]
+	def refresh_run(self) -> None:
+		"""the tiles show the newest selected run, next to the other one when (2) are selected, else to the best earlier one"""
+		runs = self.run_history.selected_runs()
 		if not runs:
-			self.chart.set_run([], {})
-			self.chart_title.setText('')
-			self.chart_note.setText('')
+			self.run_tiles.set_run([], {})
+			self.run_caption.setText('No results yet. Press Run Benchmark to add the first.')
 			return
-		rows = sort_by_resolution(runs[0])
-		first = rows[0]
+		rows = runs[0]
 		if len(runs) == 2:
 			other = runs[1][0]
-			ghost = { entry.get('resolution'): float(entry.get('fps') or 0) for entry in runs[1] }
-			note = 'Dashed outline: the run of %s (%s, %s).' % (other.get('when'), format_processors(other), other.get('provider') or 'default')
+			earlier = { entry.get('resolution'): float(entry.get('fps') or 0) for entry in runs[1] }
+			caption = 'COMPARED RUNS'
+			note = '▲ ▼ compared with the run of %s: %s' % (format_when(other.get('when')), format_processors(other))
+			if (rows[0].get('settings') == 'default') != (other.get('settings') == 'default'):
+				note += '. One of the two %s, so they were not the same test.' % OLD_SETTINGS_NOTE
 		else:
-			ghost = best_earlier(rows, history)
-			note = 'Dashed outline: the best other result with the same processors and models.' if ghost else 'Run again with another provider or setting, then select rows of both runs to compare them.'
-			if len(runs) > 2:
-				note = 'Select rows of two runs to compare them. ' + note
-		settings = [ format_processors(first), first.get('provider') or 'default', '%s threads' % first.get('threads') if first.get('threads') else '', first.get('mode') or '', first.get('when') or '' ]
-		self.chart_title.setText('  ·  '.join(part for part in settings if part))
-		self.chart_note.setText(note)
-		self.chart.set_run(rows, ghost)
-
-	def export_entries(self) -> List[Dict[str, Any]]:
-		history = self.session.config.get('benchmark_history') or []
-		selected = sorted({ index.row() for index in self.table.selectionModel().selectedRows() })
-		if selected:
-			return [ history[row] for row in selected if row < len(history) ]
-		if not history:
-			return []
-		# without a selection, export every row of the latest run
-		latest = run_key(history[0])
-		return [ entry for entry in history if run_key(entry) == latest ]
+			earlier = best_earlier(rows, self.session.config.get('benchmark_history') or [])
+			caption = 'LATEST RUN' if rows is self.run_history.runs[0] else 'SELECTED RUN'
+			note = '▲ ▼ compared with the best earlier run of the same processors and models' if earlier else 'No earlier run of the same processors and models to compare with'
+		self.run_caption.setText(caption)
+		self.run_note.setText(note)
+		self.run_tiles.set_run(rows, earlier)
 
 	def export_results(self) -> None:
-		entries = self.export_entries()
+		entries = [ entry for rows in self.run_history.selected_runs() for entry in rows ]
 		if not entries:
 			return
 		folder = self.session.config.get('benchmark_export_dir') or QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)

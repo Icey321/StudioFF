@@ -17,6 +17,8 @@ from PySide6.QtCore import QObject, QProcess, Signal
 
 from unittest import mock
 
+from ffstudio.benchmark_report import best_earlier, same_setup
+from ffstudio.benchmark_results import format_fps, format_when, group_runs
 from ffstudio import cleanup, config, gif_run, media, platforms, stream_client, virtual_camera
 from ffstudio.config import AppConfig, migrate_data_dir
 from ffstudio.environment import facefusion_stamp, is_newer_version, read_facefusion_commit
@@ -24,7 +26,7 @@ from ffstudio.face_mapping import SELECTED, pass_distance, person_face_maps, pla
 from ffstudio.media import VideoReader, animation_to_video, format_seconds, frame_timing, read_frame, read_image
 from ffstudio.output_name import build_output, build_output_path, clean_name, expand, replaced_original, unknown_tags
 from ffstudio.pages.batch import BatchPage
-from ffstudio.pages.benchmark import BenchmarkPage
+from ffstudio.pages.benchmark import BenchmarkPage, benchmark_values
 from ffstudio.pages.studio import SourceSelection, StudioPage
 from ffstudio.pages.webcam import WebcamPage
 from ffstudio.platforms import drive_is_off
@@ -1664,6 +1666,48 @@ class MonitorPauseTest(unittest.TestCase):
 		with mock.patch.object(monitor, 'start') as start:
 			monitor.set_paused(False)
 			start.assert_called_once()
+
+
+class BenchmarkValuesTest(unittest.TestCase):
+	SCHEMA = Schema({ 'processors': [ 'face_swapper' ], 'options':
+	{
+		'processors': { 'flag': '--processors', 'default': [ 'face_swapper' ], 'multiple': True },
+		'face_mask_blur': { 'flag': '--face-mask-blur', 'default': 0.3, 'group': 'face_masker' },
+		'face_swapper_model': { 'flag': '--face-swapper-model', 'default': 'a', 'choices': [ 'a', 'b' ], 'group': 'face_swapper' },
+		'execution_providers': { 'flag': '--execution-providers', 'default': [ 'cuda' ], 'choices': [ 'cuda', 'cpu' ], 'multiple': True, 'group': 'execution' },
+		'execution_thread_count': { 'flag': '--execution-thread-count', 'default': 8, 'group': 'execution' }
+	} })
+
+	def test_only_the_test_card_differs_from_the_defaults(self) -> None:
+		settings = { 'processors': [ 'face_swapper' ], 'swapper_model': 'b', 'provider': 'cpu', 'threads': 4 }
+		args = build_option_args(self.SCHEMA, benchmark_values(self.SCHEMA, settings))
+		self.assertEqual(args, [ '--face-swapper-model', 'b', '--execution-providers', 'cpu', '--execution-thread-count', '4' ])
+
+	def test_old_results_do_not_compare_with_new_ones(self) -> None:
+		old = { 'processors': [ 'face_swapper' ], 'models': {} }
+		self.assertTrue(same_setup(old, dict(old)))
+		self.assertFalse(same_setup(old, dict(old, settings = 'default')))
+
+
+class BenchmarkHistoryTest(unittest.TestCase):
+	def test_only_earlier_runs_of_the_same_setup_count(self) -> None:
+		def result(run_id : int, fps : float, **more : object) -> dict:
+			return dict({ 'run_id': run_id, 'resolution': '240p', 'fps': fps, 'processors': [ 'face_swapper' ], 'models': {}, 'settings': 'default' }, **more)
+
+		history = [ result(5, 90), result(4, 50), result(3, 70, settings = None), result(2, 40), result(1, 60, models = { 'face_swapper': 'b' }) ]
+		self.assertEqual(best_earlier([ history[1] ], history), { '240p': 40.0 })
+		self.assertEqual(best_earlier([ history[0] ], history), { '240p': 50.0 })
+		self.assertEqual(best_earlier([ history[3] ], history), {})
+
+	def test_one_row_per_run(self) -> None:
+		history = [ { 'run_id': 2, 'resolution': '240p' }, { 'when': 'x', 'resolution': '1080p' }, { 'when': 'x', 'resolution': '240p' } ]
+		self.assertEqual([ [ row.get('resolution') for row in rows ] for rows in group_runs(history) ], [ [ '240p' ], [ '240p', '1080p' ] ])
+
+	def test_dates_and_speeds_read_easily(self) -> None:
+		self.assertEqual(format_when('2001-01-05 00:07'), 'Jan 5 2001, 12:07 AM')
+		self.assertEqual(format_when('2001-12-30 21:11'), 'Dec 30 2001, 9:11 PM')
+		self.assertEqual(format_when('unknown'), 'unknown')
+		self.assertEqual([ format_fps(fps) for fps in (118.13, 9.96, 5.09) ], [ '118', '10', '5.1' ])
 
 
 class ClearResultsTest(unittest.TestCase):

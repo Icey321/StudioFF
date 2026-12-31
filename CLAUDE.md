@@ -54,3 +54,7 @@
   `ffstudio/media.py`; a running clock uses `format_length`.
 - A finished run's time shows once, as "Total m:ss" beside the progress bar, not again in
   the status line.
+
+- The Benchmark page runs on FaceFusion's default settings, never Studio's (those change over time). Only what its Test
+  panel offers can differ (`benchmark_values` in `pages/benchmark.py`). The panel leaves out Age Modifier, Face Debugger,
+  Face Editor, Frame Colorizer and Lip Syncer, and the results history shows the processors used (Nik, 2026-12-30).

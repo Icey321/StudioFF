@@ -111,6 +111,7 @@ If `install.ps1` installed uv, remove it with `winget uninstall astral-sh.uv`.
 | `ffstudio/runner.py` | `QProcess` wrapper that parses FaceFusion's progress bar output |
 | `ffstudio/session.py` | Shared state: config, schema, option values, runner |
 | `ffstudio/crash_log.py` | Writes errors nobody caught and hard crashes to `crash.log` in the data folder |
+| `ffstudio/benchmark_results.py` | The Benchmark page's results: FPS tiles and the run history |
 | `ffstudio/benchmark_report.py` | Draws the exported benchmark image (hardware, settings, results) |
 | `ffstudio/gif_run.py` | Runs inside the FaceFusion environment: GIF → video → FaceFusion → GIF, or a video copy → FaceFusion → animated WebP; `--finish` does only the last step after face mapping's passes |
 | `ffstudio/content_check.py` | Runs inside the FaceFusion environment: FaceFusion's NSFW filter on targets, without processing |
